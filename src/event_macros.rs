@@ -67,6 +67,14 @@ macro_rules! windows {
                         self.way.set_exclusive_zone(val);
                     }
 
+                    pub fn set_margins(&self, top: i32, right: i32, bottom: i32, left: i32) {
+                        self.way.set_margins(top, right, bottom, left);
+                    }
+
+                    pub fn set_anchor(&self, anchor: $crate::layer_properties::LayerAnchor) {
+                        self.way.set_anchor(anchor);
+                    }
+
                     pub fn get_handler(&self) -> WinHandle {
                         self.way.get_handler()
                     }

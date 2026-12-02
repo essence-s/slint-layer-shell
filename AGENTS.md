@@ -57,7 +57,13 @@ entre todas las ventanas. No la dupliques por ventana bajo ninguna circunstancia
   - `wl_display@1.error: "layerSurface was not configured, but a buffer was attached"`
   - Tras ese error el socket queda legible para siempre → busy-spin 100% CPU.
 - Excepciones que NO requieren gating (estado de superficie, no de capa):
-  input/opaque regions, viewport, attach(None) de `hide`.
+  input/opaque regions, viewport, attach(None) de `hide`, y los movimientos
+  puros (`WinHandle::set_margins`/`set_anchor`: no cambian tamaño ni buffer y
+  el compositor no está obligado a responder con un `configure`).
+- `set_margins`/`set_anchor` son deliberadamente **baratos**: un `insert_idle`,
+  un `commit` que solo lleva estado de capa (ninguno si la ventana está
+  oculta, porque `show_again` reaplica `WindowConf`) y un early-return si el
+  valor no cambió. Nada de redraw ni de frame callbacks.
 
 ### R3 — buffer age correcto
 - En `with_buffer` (skia_non_docs.rs): buffer fresco → `age=0`

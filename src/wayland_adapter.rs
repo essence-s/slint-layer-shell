@@ -37,7 +37,7 @@ use smithay_client_toolkit::{
     shell::{
         WaylandSurface,
         wlr_layer::{
-            KeyboardInteractivity, LayerShell, LayerShellHandler, LayerSurface,
+            Anchor, KeyboardInteractivity, LayerShell, LayerShellHandler, LayerSurface,
             LayerSurfaceConfigure,
         },
     },
@@ -473,6 +473,59 @@ impl WaylandWindow {
         inner.layer.commit();
     }
 
+    /// Moves the layer surface by changing its margins, in logical px
+    /// (`top`, `right`, `bottom`, `left`).
+    ///
+    /// Position-only state: it does not resize the surface, so the attached
+    /// buffer and the frame pacing stay valid. The compositor is not required
+    /// to answer a margin change with a new `configure`, so this deliberately
+    /// leaves `configured` untouched (gating here would freeze rendering on a
+    /// compositor that does not re-send it). One commit is issued, and none at
+    /// all while hidden: `show_again` re-applies the whole config anyway.
+    pub fn set_margins(&self, top: i32, right: i32, bottom: i32, left: i32) {
+        let inner = &*self.0;
+        {
+            let mut config = inner.config.borrow_mut();
+            if config.margin == (top, right, bottom, left) {
+                return;
+            }
+            config.margin = (top, right, bottom, left);
+        }
+        log::info!(
+            "Win: {} margins set: [top: {top}, right: {right}, bottom: {bottom}, left: {left}]",
+            inner.span
+        );
+        inner.layer.set_margin(top, right, bottom, left);
+        if !inner.is_hidden.get() {
+            inner.layer.commit();
+        }
+    }
+
+    /// Changes which screen edges the surface is anchored to (an empty set
+    /// centres it). Same position-only handling as [`Self::set_margins`]:
+    /// no `configure` gating, one commit (none while hidden).
+    pub fn set_anchor(&self, anchor: Anchor) {
+        let inner = &*self.0;
+        {
+            let mut config = inner.config.borrow_mut();
+            let current = config
+                .anchor
+                .iter()
+                .flatten()
+                .copied()
+                .reduce(|a, b| a | b);
+            if current == Some(anchor) {
+                return;
+            }
+            config.anchor = [Some(anchor), None, None, None];
+        }
+        log::info!("Win: {} anchor set: {anchor:?}", inner.span);
+        inner.layer.set_anchor(anchor);
+        if !inner.is_hidden.get() {
+            inner.layer.commit();
+        }
+    }
+
     pub fn get_handler(&self) -> WinHandle {
         log::info!("Win: {} handle provided.", self.0.span);
         WinHandle { handle: self.0.loop_handle.clone(), idx: self.0.id }
@@ -709,6 +762,18 @@ impl WinHandle {
 
     pub fn set_exclusive_zone(&self, val: i32) {
         self.with_window(move |win| win.set_exclusive_zone(val));
+    }
+
+    /// Moves the surface to `(top, right, bottom, left)` margins (logical px).
+    /// Cheap: one queued idle callback and, if the window is visible, one
+    /// commit that only carries layer state (no redraw, no new buffer).
+    pub fn set_margins(&self, top: i32, right: i32, bottom: i32, left: i32) {
+        self.with_window(move |win| win.set_margins(top, right, bottom, left));
+    }
+
+    /// Re-anchors the surface; changing anchors is also position-only.
+    pub fn set_anchor(&self, anchor: Anchor) {
+        self.with_window(move |win| win.set_anchor(anchor));
     }
 }
 
