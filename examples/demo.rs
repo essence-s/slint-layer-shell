@@ -1,7 +1,4 @@
-use slint_layer_shell::{
-    layer_properties::{LayerAnchor, LayerType, WindowConf},
-    run_windows, windows,
-};
+use slint_layer_shell::layer_properties::{LayerAnchor, LayerType, WindowConf};
 
 slint::slint! {
     export component BarUi inherits Window {
@@ -68,43 +65,53 @@ slint::slint! {
     }
 }
 
-windows!(BarUi, PanelUi);
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::builder().filter_level(log::LevelFilter::Info).init();
-
-    let bar_conf = WindowConf::builder()
+fn bar_conf() -> WindowConf {
+    WindowConf::builder()
         .width(1366_u32)
         .height(36_u32)
         .anchor_1(LayerAnchor::TOP | LayerAnchor::LEFT | LayerAnchor::RIGHT)
         .exclusive_zone(36)
         .layer_type(LayerType::Top)
         .build()
-        .unwrap();
+        .unwrap()
+}
 
-    let panel_conf = WindowConf::builder()
+fn panel_conf() -> WindowConf {
+    WindowConf::builder()
         .width(300_u32)
         .height(280_u32)
         .anchor_1(LayerAnchor::TOP | LayerAnchor::RIGHT)
         .margins(60, 20, 0, 0)
         .layer_type(LayerType::Overlay)
         .build()
-        .unwrap();
+        .unwrap()
+}
 
-    let bar = BarUiWl::spawn("demo-bar", bar_conf);
-    let panel = PanelUiWl::spawn("demo-panel", panel_conf);
+// Una sola declaración: genera BarUiWl/PanelUiWl, los spawnea y deja
+// `Shell::run` con el event loop compartido.
+slint_layer_shell::shell! {
+    struct Shell {
+        bar: BarUi = "demo-bar" => bar_conf(),
+        panel: PanelUi = "demo-panel" => panel_conf(),
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    env_logger::builder().filter_level(log::LevelFilter::Info).init();
+
+    let shell = Shell::new();
 
     // Toggle the bar from the panel: exercises WinHandle + hide/show path.
-    let bar_handle = bar.get_handler();
-    panel.on_toggle_bar(move || {
+    let bar_handle = shell.bar.get_handler();
+    shell.panel.on_toggle_bar(move || {
         bar_handle.toggle();
     });
 
     // Optional scripted check: DEMO_AUTOTEST=1 hides/shows the bar through
     // slint timers (also validates the TimerList -> calloop timeout path).
     if std::env::var_os("DEMO_AUTOTEST").is_some() {
-        let h1 = bar.get_handler();
-        let h2 = bar.get_handler();
+        let h1 = shell.bar.get_handler();
+        let h2 = shell.bar.get_handler();
         slint::Timer::single_shot(std::time::Duration::from_secs(2), move || {
             log::info!("AUTOTEST: hiding bar");
             h1.hide();
@@ -116,8 +123,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Resize del panel (WinHandle::set_size): crece por encima del tamaño
         // inicial (el pool de shm se agranda solo) y vuelve.
-        let p1 = panel.get_handler();
-        let p2 = panel.get_handler();
+        let p1 = shell.panel.get_handler();
+        let p2 = shell.panel.get_handler();
         slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
             log::info!("AUTOTEST: panel 300x420");
             p1.set_size(300, 420);
@@ -128,5 +135,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    run_windows![windows: [bar, panel]]
+    shell.run()
 }

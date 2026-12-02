@@ -1,7 +1,7 @@
 #[macro_export]
 macro_rules! windows {
     ($($slint_win:ty),+) => {
-        use $crate::wayland_adapter::{WinHandle, WaylandWindow};
+        use $crate::wayland_adapter::WaylandWindow;
         #[allow(unused_imports)]
         use std::io::Write;
         $crate::macro_internal::paste! {
@@ -79,7 +79,7 @@ macro_rules! windows {
                         self.way.set_size(width, height);
                     }
 
-                    pub fn get_handler(&self) -> WinHandle {
+                    pub fn get_handler(&self) -> $crate::wayland_adapter::WinHandle {
                         self.way.get_handler()
                     }
 
@@ -110,6 +110,87 @@ macro_rules! windows {
                     }
                 }
             )+
+        }
+    };
+}
+
+/// Declares all windows of the app in one place: spawns them with their
+/// `WindowConf`, hides the ones marked in `hidden`, and gives the whole set
+/// to the event loop. Replaces `windows![] + spawn + hide + run_windows!`.
+///
+/// Every entry must end with a comma (the `expr` fragment rule).
+///
+/// ```ignore
+/// slint_layer_shell::shell! {
+///     pub struct Shell {
+///         bar: StatusBarWindow = "barrita" => bar_conf(),
+///         panel: ControlCenter = "control-center" => panel_conf(),
+///     }
+///     hidden: [panel]
+/// }
+///
+/// let shell = Shell::new();   // spawn + hide
+/// shell.run()                 // event loop
+/// ```
+#[macro_export]
+macro_rules! shell {
+    (
+        $(#[$shell_meta:meta])*
+        $vis:vis struct $shell:ident {
+            $(
+                $(#[$field_meta:meta])*
+                $field:ident : $win:ty = $name:literal => $conf:expr
+            ),+ $(,)?
+        }
+        $(hidden: [ $($hidden_field:ident),* $(,)? ])?
+        $(,)?
+    ) => {
+        $crate::windows![$($win),+];
+
+        $crate::macro_internal::paste! {
+            $(#[$shell_meta])*
+            #[derive(Debug)]
+            $vis struct $shell {
+                $(
+                    $(#[$field_meta])*
+                    pub $field: [<$win Wl>],
+                )+
+            }
+
+            impl $shell {
+                /// Spawns every surface in declaration order and hides the
+                /// ones listed in `hidden`.
+                pub fn new() -> Self {
+                    let shell = Self {
+                        $(
+                            $field: [<$win Wl>]::spawn($name, $conf),
+                        )+
+                    };
+                    $(
+                        $(
+                            shell.$hidden_field.hide();
+                        )*
+                    )?
+                    shell
+                }
+
+            }
+
+            impl Default for $shell {
+                fn default() -> Self {
+                    Self::new()
+                }
+            }
+        }
+
+        // Fuera del `paste!`: `$crate` no se puede usar dentro de su expansión.
+        impl $shell {
+            /// Consumes the shell and runs the shared event loop.
+            pub fn run(self) -> Result<(), Box<dyn ::std::error::Error>> {
+                $crate::run_event_loop(vec![
+                    $(Box::new(self.$field) as Box<dyn $crate::WindowHandler>),+
+                ])
+            }
         }
     };
 }

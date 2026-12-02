@@ -159,7 +159,8 @@ Interpretación rápida:
 
 - Conventional commits: tipo en inglés, cuerpo en español (≤72 cols).
 - Cambios internos/rendimiento = `perf`; `feat` solo si la API pública
-  (`windows!`, `run_windows!`, `WindowConf`, `spawn`, `WinHandle`) cambió.
+  (`windows!`, `shell!`, `run_windows!`, `WindowConf`, `spawn`, `WinHandle`)
+  cambió.
 
 ---
 
@@ -167,9 +168,9 @@ Interpretación rápida:
 
 | Archivo | Responsabilidad |
 |---|---|
-| `src/lib.rs` | API pública: `windows!`, `run_windows!`, `run_event_loop` |
+| `src/lib.rs` | API pública: `windows!`, `shell!`, `run_windows!`, `run_event_loop` |
 | `src/configure.rs` | `WindowConf` + builder (width/height/anchor/margins/layer…) |
-| `src/event_macros.rs` | Macro `windows!` → genera `<Comp>Wl::spawn/hide/toggle…` |
+| `src/event_macros.rs` | `windows!` → genera `<Comp>Wl::spawn/hide/toggle…`; `shell!` → además agrupa las ventanas en un struct con `new()`/`run()` |
 | `src/wayland_adapter.rs` | `AppData`/`SharedStates`, `ensure_app`, `create_window`, `WaylandWindow`/`WinHandle`, `render_window`, `sweep`, handlers de capa/escala |
 | `src/wayland_adapter/win_impl.rs` | Input: pointer/keyboard → `WindowEvent` de slint |
 | `src/wayland_adapter/way_helper.rs` | `set_config`, `PointerState`+cursores, registro del source eventfd |
