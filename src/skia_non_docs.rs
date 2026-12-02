@@ -24,7 +24,7 @@ pub struct SkiaSoftwareBufferReal {
 }
 
 impl SkiaSoftwareBufferReal {
-    fn refresh_buffer(&self, width: i32, height: i32) -> Buffer {
+    pub(crate) fn refresh_buffer(&self, width: i32, height: i32) -> Buffer {
         let stride = width * 4;
         let (buffer, _raw_canvas) = self
             .pool
@@ -73,7 +73,11 @@ impl RenderBuffer for SkiaSoftwareBufferReal {
 pub struct SkiaWindowAdapter {
     pub(crate) window: Window,
     pub(crate) size: Cell<PhysicalSize>,
-    pub(crate) size_original: Cell<PhysicalSize>,
+    /// Buffer adjunto al surface. Lo comparten el adaptador y la ventana
+    /// Wayland: cualquier cambio de tamaño (UI o Slint) rehace el slot y deja
+    /// aquí el buffer nuevo, para que canvas y buffer adjunto sean la misma
+    /// memoria (R3).
+    pub(crate) buffer: Rc<RefCell<Option<Buffer>>>,
     pub(crate) renderer: SkiaRenderer,
     #[allow(dead_code)]
     pub(crate) buffer_slint: Rc<SkiaSoftwareBufferReal>,
@@ -111,8 +115,20 @@ impl WindowAdapter for SkiaWindowAdapter {
     }
 
     fn set_size(&self, size: slint::WindowSize) {
+        let physical = size.to_physical(self.scale_factor.get());
+        if physical == self.size.get() {
+            return;
+        }
         log::info!("Set_size is called");
-        self.size.set(size.to_physical(self.scale_factor.get()));
+        self.size.set(physical);
+        // El renderer pinta en el slot del buffer: si la ventana crece y el
+        // buffer no, Skia escribe fuera del slot.
+        if physical.width > 0 && physical.height > 0 {
+            *self.buffer.borrow_mut() = Some(
+                self.buffer_slint
+                    .refresh_buffer(physical.width as i32, physical.height as i32),
+            );
+        }
         self.window
             .dispatch_event(slint::platform::WindowEvent::Resized {
                 size: size.to_logical(self.scale_factor.get()),
@@ -147,7 +163,7 @@ impl SkiaWindowAdapter {
         Rc::new_cyclic(|w: &Weak<Self>| Self {
             window: slint::Window::new(w.clone()),
             size: Cell::new(PhysicalSize { width, height }),
-            size_original: Cell::new(PhysicalSize { width, height }),
+            buffer: Rc::new(RefCell::new(None)),
             renderer,
             buffer_slint: buffer,
             scale_factor: Cell::new(1.),
@@ -185,19 +201,17 @@ impl SkiaWindowAdapter {
         self.window.try_dispatch_event(event)
     }
 
-    pub(crate) fn changed_scale_factor(&self, scale: u32) -> (Buffer, u32, u32, f32) {
+    pub(crate) fn changed_scale_factor(&self, scale: u32) -> (u32, u32, f32) {
         let width: u32 = (self.size.get().width * scale + 60) / 120;
         let height: u32 = (self.size.get().height * scale + 60) / 120;
         let scale_factor: f32 = scale as f32 / 120.0;
         self.scale_factor.set(scale_factor);
         self.size.set(PhysicalSize { width, height });
         log::info!("Physical Size: width: {}, height: {}", width, height);
-        (
+        *self.buffer.borrow_mut() = Some(
             self.buffer_slint
                 .refresh_buffer(width as i32, height as i32),
-            width,
-            height,
-            scale_factor,
-        )
+        );
+        (width, height, scale_factor)
     }
 }

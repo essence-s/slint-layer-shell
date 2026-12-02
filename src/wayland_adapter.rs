@@ -43,7 +43,7 @@ use smithay_client_toolkit::{
     },
     shm::{
         Shm, ShmHandler,
-        slot::{Buffer, SlotPool},
+        slot::SlotPool,
     },
 };
 use std::{
@@ -137,12 +137,17 @@ impl std::fmt::Debug for WaylandWindow {
 
 pub(crate) struct WaylandWindowInner {
     pub(crate) id: usize,
+    /// El buffer vive en el adaptador (`adapter.buffer`): así cualquier cambio
+    /// de tamaño, venga de la UI (`WinHandle::set_size`) o de Slint, deja el
+    /// canvas y el buffer adjunto en el mismo slot y tamaño (R3).
     pub(crate) adapter: Rc<SkiaWindowAdapter>,
-    pub(crate) buffer: RefCell<Buffer>,
     pub(crate) layer: LayerSurface,
     pub(crate) viewport: Viewport,
     pub(crate) config: RefCell<WindowConf>,
     pub(crate) input_region: Region,
+    /// True si el cliente recortó la input region a mano: al redimensionar
+    /// solo se rehace la región si sigue siendo la default (todo el surface).
+    pub(crate) input_region_custom: Cell<bool>,
     pub(crate) opaque_region: Region,
     pub(crate) first_configure: Cell<bool>,
     /// True once the layer surface received its first configure; buffers may
@@ -315,6 +320,7 @@ impl WaylandWindow {
             height,
             &app.data.shared.skia_ctx,
         );
+        *adapter_value.buffer.borrow_mut() = Some(way_pri_buffer);
         ADAPTERS.with_borrow_mut(|v| v.push(adapter_value.clone()));
 
         let id = app.data.windows.len();
@@ -323,11 +329,11 @@ impl WaylandWindow {
         let win = WaylandWindow(Rc::new(WaylandWindowInner {
             id,
             adapter: adapter_value,
-            buffer: RefCell::new(way_pri_buffer),
             layer,
             viewport,
             config: RefCell::new(window_conf),
             input_region,
+            input_region_custom: Cell::new(false),
             opaque_region,
             first_configure: Cell::new(true),
             configured: Cell::new(false),
@@ -392,6 +398,7 @@ impl WaylandWindow {
             inner.span, x, y, width, height
         );
         inner.input_region.add(x, y, width, height);
+        inner.input_region_custom.set(true);
         self.apply_regions_and_commit();
     }
 
@@ -402,6 +409,7 @@ impl WaylandWindow {
             inner.span, x, y, width, height
         );
         inner.input_region.subtract(x, y, width, height);
+        inner.input_region_custom.set(true);
         self.apply_regions_and_commit();
     }
 
@@ -526,6 +534,90 @@ impl WaylandWindow {
         }
     }
 
+    /// Resizes the layer surface and its Slint window, in logical px.
+    ///
+    /// Unlike margins, the size is layer state: the compositor answers with a
+    /// new `configure` and rendering waits for it (same gate as `show_again`),
+    /// so the first frame after the change already has the final size. The
+    /// shm buffer and the Slint window are resized here too: the renderer
+    /// writes into that buffer, and drawing a bigger window into the old one
+    /// is out of bounds.
+    ///
+    /// The default input region (whole surface) is rebuilt for the new size:
+    /// leaving the old rect behind makes the compositor deliver input in a
+    /// strip that is no longer on screen. A region the client cut by hand
+    /// (`add_input_region`/`subtract_input_region`) is left untouched.
+    pub fn set_size(&self, width: u32, height: u32) {
+        let inner = &*self.0;
+        if width == 0 || height == 0 {
+            log::warn!("Win: {} ignoring zero size", inner.span);
+            return;
+        }
+        let (old_width, old_height);
+        {
+            let mut config = inner.config.borrow_mut();
+            if config.width == width && config.height == height {
+                return;
+            }
+            old_width = config.width;
+            old_height = config.height;
+            config.width = width;
+            config.height = height;
+        }
+        log::info!("Win: {} size set: [{width}x{height}]", inner.span);
+
+        // La input region default era `0,0,viejo`: se rehace al tamaño nuevo,
+        // si no el compositor sigue dando input en la franja que ya no existe
+        // (clicks que no llegan a lo de debajo). Si el cliente la recortó a
+        // mano, es suya: se deja como está.
+        if !inner.input_region_custom.get() {
+            inner
+                .input_region
+                .subtract(0, 0, old_width as i32, old_height as i32);
+            inner.input_region.add(0, 0, width as i32, height as i32);
+        }
+
+        let scale = inner.adapter.scale_factor.get();
+        let phys_w = ((width as f32) * scale).round().max(1.0) as u32;
+        let phys_h = ((height as f32) * scale).round().max(1.0) as u32;
+
+        // El buffer viejo ya no mide lo que el surface: se despega antes de
+        // reemplazarlo para no mostrar un frame con el tamaño anterior.
+        if !inner.is_hidden.get() {
+            inner.layer.wl_surface().attach(None, 0, 0);
+            inner.layer.commit();
+        }
+        // El adaptador rehace el buffer y avisa a Slint del tamaño nuevo.
+        inner.adapter.set_size(slint::WindowSize::Physical(
+            slint::PhysicalSize::new(phys_w, phys_h),
+        ));
+
+        // El buffer se dibuja a resolución física pero el surface mide en
+        // lógicos: el viewport es lo que encoge el buffer al tamaño del
+        // surface. Sin actualizarlo aquí, el compositor sigue mapeando el
+        // buffer nuevo al destino viejo y el contenido sale estirado.
+        inner
+            .viewport
+            .set_source(0., 0., phys_w as f64, phys_h as f64);
+        inner.viewport.set_destination(width as i32, height as i32);
+
+        {
+            let config = inner.config.borrow();
+            set_config(
+                &config,
+                &inner.layer,
+                Some(inner.input_region.wl_region()),
+                Some(inner.opaque_region.wl_region()),
+            );
+        }
+        // Re-applying layer state requires a fresh configure round before the
+        // next buffer is attached.
+        inner.first_configure.set(true);
+        inner.configured.set(false);
+        inner.frame_pending.set(false);
+        inner.layer.commit();
+    }
+
     pub fn get_handler(&self) -> WinHandle {
         log::info!("Win: {} handle provided.", self.0.span);
         WinHandle { handle: self.0.loop_handle.clone(), idx: self.0.id }
@@ -624,7 +716,9 @@ impl AppData {
             }
         }
 
-        surface.attach(Some(inner.buffer.borrow().wl_buffer()), 0, 0);
+        let buffer = inner.adapter.buffer.borrow();
+        let Some(buffer) = buffer.as_ref() else { return };
+        surface.attach(Some(buffer.wl_buffer()), 0, 0);
 
         // Pacing: every real commit requests exactly one frame callback, so the
         // next draw only happens after the compositor has consumed the previous
@@ -775,6 +869,12 @@ impl WinHandle {
     pub fn set_anchor(&self, anchor: Anchor) {
         self.with_window(move |win| win.set_anchor(anchor));
     }
+
+    /// Resizes the surface and its Slint window (logical px). Layer state: the
+    /// next frame waits for the matching `configure`.
+    pub fn set_size(&self, width: u32, height: u32) {
+        self.with_window(move |win| win.set_size(width, height));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -910,7 +1010,12 @@ impl FractionalScaleHandler for AppData {
         let inner = &*win.0;
         log::info!("[scale] {} preferred scale: {scale}", inner.span);
 
-        let size_old = inner.adapter.size_original.get();
+        // Tamaño lógico del surface (el del layer-shell): no cambia con la
+        // escala, es el destino del viewport.
+        let (logical_width, logical_height) = {
+            let config = inner.config.borrow();
+            (config.width, config.height)
+        };
         inner.layer.wl_surface().damage_buffer(
             0,
             0,
@@ -918,22 +1023,15 @@ impl FractionalScaleHandler for AppData {
             inner.adapter.size.get().height as i32,
         );
 
-        let (buffer, width, height, scale_factor) = inner.adapter.changed_scale_factor(scale);
-        {
-            let mut config = inner.config.borrow_mut();
-            config.width = width;
-            config.height = height;
-        }
-        *inner.buffer.borrow_mut() = buffer;
+        let (width, height, scale_factor) = inner.adapter.changed_scale_factor(scale);
 
         inner
             .adapter
             .try_dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor })
             .unwrap();
 
-        let size = inner.adapter.size.get();
-        inner.viewport.set_source(0., 0., size.width.into(), size.height.into());
-        inner.viewport.set_destination(size_old.width as i32, size_old.height as i32);
+        inner.viewport.set_source(0., 0., width as f64, height as f64);
+        inner.viewport.set_destination(logical_width as i32, logical_height as i32);
 
         inner.adapter.request_redraw();
         inner.frame_pending.set(false);

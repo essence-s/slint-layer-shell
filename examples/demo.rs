@@ -113,6 +113,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 h2.show_again();
             });
         });
+
+        // Resize del panel (WinHandle::set_size): crece por encima del tamaño
+        // inicial (el pool de shm se agranda solo) y vuelve.
+        let p1 = panel.get_handler();
+        let p2 = panel.get_handler();
+        slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
+            log::info!("AUTOTEST: panel 300x420");
+            p1.set_size(300, 420);
+            slint::Timer::single_shot(std::time::Duration::from_secs(2), move || {
+                log::info!("AUTOTEST: panel 300x280");
+                p2.set_size(300, 280);
+            });
+        });
     }
 
     run_windows![windows: [bar, panel]]

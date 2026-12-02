@@ -81,7 +81,33 @@ entre todas las ventanas. No la dupliques por ventana bajo ninguna circunstancia
 - Pedir frames perpetuamente (código viejo) = ciclo infinito de repaints.
   El objetivo del proyecto es **idle ≈ 0% CPU**: no lo rompas.
 
-### R5 — primer frame intacto
+### R5 — `set_size` = surface + buffer + ventana Slint
+- `WinHandle::set_size(w, h)` (lógico) tiene que hacer las tres cosas juntas:
+  `layer.set_size` (estado de capa, gate por R2), buffer shm nuevo al tamaño
+  físico (`refresh_buffer`, guardado en `inner.buffer`) y `adapter.set_size`
+  (para que Slint relea y `render_window` dañe/adjunte el tamaño correcto).
+- Si se redimensiona la ventana Slint sin recrear el buffer, el renderer pinta
+  un canvas mayor que el slot: contenido cortado o pánico en Skia. Si se
+  recrea el buffer sin `adapter.set_size`, `with_buffer` recibe un `size` que
+  no es el del canvas.
+- Antes de crear el buffer nuevo se hace `attach(None)` + `commit` (si la
+  ventana está visible): el buffer viejo ya no mide lo que el surface.
+- La input region **default** (todo el surface) se rehace al tamaño nuevo; si
+  no, el compositor sigue mandando input en la franja que ya no se ve (clicks
+  que no llegan a lo de debajo). Si el cliente la recortó a mano
+  (`input_region_custom`), se deja como está: es suya.
+- El `wp_viewport` se actualiza en el mismo paso: `source` = tamaño físico del
+  buffer nuevo, `destination` = tamaño **lógico** del surface (el de `config`).
+  El buffer se dibuja a resolución física (`w * scale`), pero el surface mide
+  en lógicos: si el destino se queda con un tamaño anterior, el compositor
+  estira el buffer y el contenido sale deformado (el menú del tray se veía
+  más alto que su contenido y con las filas espaciadas). Por lo mismo,
+  `preferred_scale` tampoco escribe medidas físicas en `config`.
+- Ojo con los `.slint`: si el root de la `Window` tiene alto fijo y `set_size`
+  lo reduce, Slint centra el root (contenido desplazado). El root debe seguir
+  al tamaño (p. ej. `height: menu-height`).
+
+### R6 — primer frame intacto
 - Estado inicial obligatorio: `first_configure=true`, `needs_redraw=true`,
   `configured=false`. El primer attach debe ocurrir únicamente después de
   (configure recibido) ∧ (skia pintó realmente).

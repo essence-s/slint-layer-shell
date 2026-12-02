@@ -75,6 +75,10 @@ macro_rules! windows {
                         self.way.set_anchor(anchor);
                     }
 
+                    pub fn set_size(&self, width: u32, height: u32) {
+                        self.way.set_size(width, height);
+                    }
+
                     pub fn get_handler(&self) -> WinHandle {
                         self.way.get_handler()
                     }
