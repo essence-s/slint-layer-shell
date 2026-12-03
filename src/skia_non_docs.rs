@@ -122,8 +122,14 @@ impl WindowAdapter for SkiaWindowAdapter {
     }
 
     fn set_size(&self, size: slint::WindowSize) {
-        let physical = size.to_physical(self.scale_factor.get());
-        if physical == self.size.get() {
+        let scale = self.scale_factor.get();
+        let physical = size.to_physical(scale);
+        let logical = size.to_logical(scale);
+        // Skip only when neither the physical nor the logical size changes: at
+        // scales below 1 two different logical sizes can map to the same
+        // truncated physical size, and the window still needs the new logical
+        // geometry.
+        if physical == self.size.get() && logical == self.size.get().to_logical(scale) {
             return;
         }
         log::info!("Set_size is called");
@@ -141,9 +147,7 @@ impl WindowAdapter for SkiaWindowAdapter {
             );
         }
         self.window
-            .dispatch_event(slint::platform::WindowEvent::Resized {
-                size: size.to_logical(self.scale_factor.get()),
-            })
+            .dispatch_event(slint::platform::WindowEvent::Resized { size: logical })
     }
 
     fn request_redraw(&self) {
@@ -214,19 +218,82 @@ impl SkiaWindowAdapter {
         self.window.try_dispatch_event(event)
     }
 
-    pub(crate) fn changed_scale_factor(&self, scale: u32) -> (u32, u32, f32) {
-        let width: u32 = (self.size.get().width * scale + 60) / 120;
-        let height: u32 = (self.size.get().height * scale + 60) / 120;
+    /// Recomputes the physical size from the logical size at `scale`
+    /// (fractional scale in 1/120 units), refreshes the buffer and returns the
+    /// new `(width, height, scale_factor, buffer_recreated)`.
+    ///
+    /// The logical size is the surface size (the one sent to layer-shell), NOT
+    /// the previous physical size: multiplying the old physical size by the
+    /// new scale compounds rounding errors and grows the buffer when the scale
+    /// goes down (300 logical @1.5 = 450 px must go back to 375 px @1.25, not
+    /// 563 px).
+    pub(crate) fn changed_scale_factor(
+        &self,
+        scale: u32,
+        logical_width: u32,
+        logical_height: u32,
+    ) -> (u32, u32, f32, bool) {
         let scale_factor: f32 = scale as f32 / 120.0;
+        let physical = scaled_physical_size(logical_width, logical_height, scale);
+        if self.scale_factor.get() == scale_factor && self.size.get() == physical {
+            // Same scale and same buffer size: nothing to recreate.
+            return (physical.width, physical.height, scale_factor, false);
+        }
         self.scale_factor.set(scale_factor);
-        self.size.set(PhysicalSize { width, height });
+        self.size.set(physical);
         // New buffer size -> new (zero-filled) slot: repaint unconditionally.
         self.needs_redraw.set(true);
-        log::info!("Physical Size: width: {}, height: {}", width, height);
+        log::info!(
+            "Physical Size: width: {}, height: {}",
+            physical.width,
+            physical.height
+        );
         *self.buffer.borrow_mut() = Some(
             self.buffer_slint
-                .refresh_buffer(width as i32, height as i32),
+                .refresh_buffer(physical.width as i32, physical.height as i32),
         );
-        (width, height, scale_factor)
+        (physical.width, physical.height, scale_factor, true)
+    }
+}
+
+/// Physical size for a logical size at a fractional scale given in 1/120
+/// units.
+///
+/// Uses the same conversion as Slint's `LogicalSize::to_physical` (truncation)
+/// so every path that resizes a window agrees on the resulting buffer size.
+/// The `.max(1)` guards against a zero-sized buffer for tiny logical sizes at
+/// scales below 1.
+fn scaled_physical_size(logical_width: u32, logical_height: u32, scale: u32) -> PhysicalSize {
+    let to_physical = |logical: u32| {
+        u32::try_from(u64::from(logical) * u64::from(scale) / 120)
+            .unwrap_or(u32::MAX)
+            .max(1)
+    };
+    PhysicalSize {
+        width: to_physical(logical_width),
+        height: to_physical(logical_height),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_change_uses_logical_size_without_compounding() {
+        // 300x280 logical at 1.5 -> 450x420 physical.
+        let p = scaled_physical_size(300, 280, 180);
+        assert_eq!((p.width, p.height), (450, 420));
+
+        // Going down to 1.25 must use the logical size again: 375x350,
+        // not 450*1.25 x 420*1.25 = 563x525.
+        let p = scaled_physical_size(300, 280, 150);
+        assert_eq!((p.width, p.height), (375, 350));
+    }
+
+    #[test]
+    fn scaled_physical_size_never_zero() {
+        let p = scaled_physical_size(1, 1, 60);
+        assert_eq!((p.width, p.height), (1, 1));
     }
 }

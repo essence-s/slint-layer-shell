@@ -17,7 +17,8 @@ protocolo xdg-shell.
 - Repintado por dirty regions y buffer age (sin repintar toda la superficie).
 - `hide`/`show`, resize, márgenes, anchors, zonas exclusivas, regiones de
   input/opaque y foco de teclado en caliente.
-- Escalado fraccional (`wp_fractional_scale_v1` + `wp_viewport`).
+- Escalado fraccional (`wp_fractional_scale_v1` + `wp_viewport`) y adopción
+  del tamaño que el compositor decida en `configure`.
 - Sin `unsafe` en el crate.
 
 ## Requisitos
@@ -160,6 +161,7 @@ El CI de GitHub ejecuta formato, clippy y tests.
   callback todavía no está soportado (el `APP` está tomado por el loop).
 - No hay `close()`/destrucción de ventanas: `hide()` las oculta, pero siguen
   vivas.
-- El tamaño inicial es una petición: el compositor puede imponer otro tamaño.
+- El tamaño inicial es una petición: si el compositor impone otro tamaño en
+  `configure`, se adopta y el buffer se redimensiona.
 - El descubrimiento de monitores y `monitor("…")` se hace al arrancar; el
   hotplug aún no se refleja en `WindowConf`.

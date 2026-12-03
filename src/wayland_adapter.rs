@@ -151,6 +151,11 @@ pub(crate) struct WaylandWindowInner {
     /// solo se rehace la región si sigue siendo la default (todo el surface).
     pub(crate) input_region_custom: Cell<bool>,
     pub(crate) opaque_region: Region,
+    /// True when the viewport source/destination must be updated in the next
+    /// commit that attaches a buffer. Updating it earlier is unsafe: a commit
+    /// carrying the new source while the previous buffer is still attached
+    /// raises `wp_viewport` `out_of_buffer`.
+    pub(crate) viewport_dirty: Cell<bool>,
     pub(crate) first_configure: Cell<bool>,
     /// True once the layer surface received its first configure; buffers may
     /// only be attached afterwards (protocol requirement).
@@ -353,6 +358,7 @@ impl WaylandWindow {
             input_region,
             input_region_custom: Cell::new(false),
             opaque_region,
+            viewport_dirty: Cell::new(true),
             first_configure: Cell::new(true),
             configured: Cell::new(false),
             frame_pending: Cell::new(false),
@@ -631,10 +637,6 @@ impl WaylandWindow {
             inner.input_region.add(0, 0, width as i32, height as i32);
         }
 
-        let scale = inner.adapter.scale_factor.get();
-        let phys_w = ((width as f32) * scale).round().max(1.0) as u32;
-        let phys_h = ((height as f32) * scale).round().max(1.0) as u32;
-
         // El buffer viejo ya no mide lo que el surface: se despega antes de
         // reemplazarlo para no mostrar un frame con el tamaño anterior.
         if !inner.is_hidden.get() {
@@ -644,18 +646,16 @@ impl WaylandWindow {
         // El adaptador rehace el buffer y avisa a Slint del tamaño nuevo.
         inner
             .adapter
-            .set_size(slint::WindowSize::Physical(slint::PhysicalSize::new(
-                phys_w, phys_h,
+            .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                width as f32,
+                height as f32,
             )));
 
         // El buffer se dibuja a resolución física pero el surface mide en
-        // lógicos: el viewport es lo que encoge el buffer al tamaño del
-        // surface. Sin actualizarlo aquí, el compositor sigue mapeando el
-        // buffer nuevo al destino viejo y el contenido sale estirado.
-        inner
-            .viewport
-            .set_source(0., 0., phys_w as f64, phys_h as f64);
-        inner.viewport.set_destination(width as i32, height as i32);
+        // lógicos. El viewport se actualiza en `render_window`, justo antes de
+        // adjuntar el buffer nuevo: adelantarlo dejaría un commit con el
+        // source nuevo y el buffer viejo (`out_of_buffer`).
+        inner.viewport_dirty.set(true);
 
         {
             let config = inner.config.borrow();
@@ -672,6 +672,63 @@ impl WaylandWindow {
         inner.configured.set(false);
         inner.frame_pending.set(false);
         inner.layer.commit();
+    }
+
+    /// Adopts a size chosen by the compositor in a `configure` event.
+    ///
+    /// `width`/`height` are surface-local (logical) pixels. Unlike
+    /// [`Self::set_size`] this does not request a new size: it rebuilds the
+    /// buffer, the Slint window and the viewport for the size the compositor
+    /// already decided, so no extra configure round-trip is needed. A zero
+    /// hint means the client keeps its requested dimension; the caller
+    /// resolves that before calling this.
+    fn apply_configured_size(&self, width: u32, height: u32) {
+        let inner = &*self.0;
+        let (old_width, old_height) = {
+            let mut config = inner.config.borrow_mut();
+            if config.width == width && config.height == height {
+                return;
+            }
+            let old = (config.width, config.height);
+            config.width = width;
+            config.height = height;
+            old
+        };
+        log::info!(
+            "Win: {} compositor size applied: [{width}x{height}] (was {old_width}x{old_height})",
+            inner.span
+        );
+
+        // The default input region covers the whole surface and must follow
+        // the new size (see `set_size`). A client-cut region is left alone.
+        if !inner.input_region_custom.get() {
+            inner
+                .input_region
+                .subtract(0, 0, old_width as i32, old_height as i32);
+            inner.input_region.add(0, 0, width as i32, height as i32);
+        }
+        // Re-apply the region objects so the next commit carries their current
+        // contents (the region itself was mutated above).
+        inner
+            .layer
+            .set_input_region(Some(inner.input_region.wl_region()));
+        inner
+            .layer
+            .set_opaque_region(Some(inner.opaque_region.wl_region()));
+
+        // Recreates the buffer at `physical = logical × scale` and dispatches
+        // `Resized` with the logical size.
+        inner
+            .adapter
+            .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                width as f32,
+                height as f32,
+            )));
+
+        inner.viewport_dirty.set(true);
+        // `set_size` already marks the redraw when the physical size changes;
+        // keep it explicit for the (rare) logical-only change at scale < 1.
+        inner.adapter.request_redraw();
     }
 
     /// Returns a cloneable handle that queues window actions on the shared
@@ -786,6 +843,25 @@ impl AppData {
         let Some(buffer) = buffer.as_ref() else {
             return;
         };
+
+        // The buffer is drawn at physical resolution while the surface is
+        // measured in logical pixels. Apply crop/scale in the same commit as
+        // the buffer: a source rectangle that does not fit the attached
+        // buffer is a `wp_viewport` `out_of_buffer` protocol error.
+        if inner.viewport_dirty.replace(false) {
+            let physical = inner.adapter.size.get();
+            let (logical_width, logical_height) = {
+                let config = inner.config.borrow();
+                (config.width, config.height)
+            };
+            inner
+                .viewport
+                .set_source(0., 0., physical.width as f64, physical.height as f64);
+            inner
+                .viewport
+                .set_destination(logical_width as i32, logical_height as i32);
+        }
+
         surface.attach(Some(buffer.wl_buffer()), 0, 0);
 
         // Pacing: every real commit requests exactly one frame callback, so the
@@ -1139,30 +1215,29 @@ impl FractionalScaleHandler for AppData {
             let config = inner.config.borrow();
             (config.width, config.height)
         };
-        inner.layer.wl_surface().damage_buffer(
-            0,
-            0,
-            inner.adapter.size.get().width as i32,
-            inner.adapter.size.get().height as i32,
-        );
 
-        let (width, height, scale_factor) = inner.adapter.changed_scale_factor(scale);
+        // Rebuild the buffer from the logical size at the new scale. Using the
+        // old physical size here compounded rounding errors (450 px @1.5 ->
+        // 563 px @1.25 instead of 375 px).
+        let (_, _, scale_factor, recreated) =
+            inner
+                .adapter
+                .changed_scale_factor(scale, logical_width, logical_height);
+        if !recreated {
+            // Same scale and buffer size: the viewport already matches.
+            return;
+        }
 
         inner
             .adapter
             .try_dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor })
             .unwrap();
 
-        inner
-            .viewport
-            .set_source(0., 0., width as f64, height as f64);
-        inner
-            .viewport
-            .set_destination(logical_width as i32, logical_height as i32);
-
+        // The viewport source/destination is applied by `render_window` in the
+        // same commit as the fresh buffer. Do not commit here: the old buffer
+        // is still attached and the new source would not match it.
+        inner.viewport_dirty.set(true);
         inner.adapter.request_redraw();
-        inner.frame_pending.set(false);
-        inner.layer.commit();
     }
 }
 
@@ -1189,16 +1264,37 @@ impl LayerShellHandler for AppData {
         inner.configured.set(true);
         // A fresh configure supersedes any outstanding frame ack for this layer.
         inner.frame_pending.set(false);
+
+        // The hint is in surface-local (logical) pixels. A zero means "client
+        // decides this dimension", so keep the size requested in the config.
+        let (requested_width, requested_height) = {
+            let config = inner.config.borrow();
+            (config.width, config.height)
+        };
+        let width = resolve_configured_dimension(configure.new_size.0, requested_width);
+        let height = resolve_configured_dimension(configure.new_size.1, requested_height);
         log::info!(
-            "[conf] {} serial={} size={}x{} hidden={}",
+            "[conf] {} serial={} hint={}x{} size={}x{} hidden={}",
             inner.span,
             serial,
             configure.new_size.0,
             configure.new_size.1,
+            width,
+            height,
             inner.is_hidden.get()
         );
+
+        // Honor a compositor-decided size (e.g. anchored to both edges on a
+        // narrower output) without asking for another configure round.
+        win.apply_configured_size(width, height);
         self.sweep(qh);
     }
+}
+
+/// Resolves a `configure` size hint: zero means the client keeps its
+/// requested size (surface-local logical pixels).
+fn resolve_configured_dimension(hint: u32, requested: u32) -> u32 {
+    if hint == 0 { requested } else { hint }
 }
 
 delegate_compositor!(AppData);
@@ -1223,4 +1319,15 @@ delegate_viewporter!(AppData);
 /// `set_platform()` (i.e. while `APP` is borrowed by `ensure_app`).
 pub(crate) fn proxy_handles() -> (SlintTaskQueue, Ping) {
     (slint_task_queue(), slint_ping())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_configured_dimension;
+
+    #[test]
+    fn configure_zero_hint_keeps_requested_size() {
+        assert_eq!(resolve_configured_dimension(0, 1366), 1366);
+        assert_eq!(resolve_configured_dimension(1920, 1366), 1920);
+    }
 }

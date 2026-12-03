@@ -96,13 +96,16 @@ entre todas las ventanas. No la dupliques por ventana bajo ninguna circunstancia
   no, el compositor sigue mandando input en la franja que ya no se ve (clicks
   que no llegan a lo de debajo). Si el cliente la recortó a mano
   (`input_region_custom`), se deja como está: es suya.
-- El `wp_viewport` se actualiza en el mismo paso: `source` = tamaño físico del
-  buffer nuevo, `destination` = tamaño **lógico** del surface (el de `config`).
-  El buffer se dibuja a resolución física (`w * scale`), pero el surface mide
-  en lógicos: si el destino se queda con un tamaño anterior, el compositor
-  estira el buffer y el contenido sale deformado (el menú del tray se veía
-  más alto que su contenido y con las filas espaciadas). Por lo mismo,
-  `preferred_scale` tampoco escribe medidas físicas en `config`.
+- El `wp_viewport` se actualiza en `render_window`, en el **mismo commit** que
+  adjunta el buffer nuevo: `source` = tamaño físico de ese buffer,
+  `destination` = tamaño **lógico** del surface (el de `config`). Aplicarlo
+  antes (p. ej. en `preferred_scale`) es un `out_of_buffer` en cuanto otro
+  commit adjunta el buffer viejo con el source nuevo. El buffer se dibuja a
+  resolución física (`w * scale`), pero el surface mide en lógicos: si el
+  destino se queda con un tamaño anterior, el compositor estira el buffer y el
+  contenido sale deformado (el menú del tray se veía más alto que su contenido
+  y con las filas espaciadas). Por lo mismo, `preferred_scale` tampoco escribe
+  medidas físicas en `config`.
 - Ojo con los `.slint`: si el root de la `Window` tiene alto fijo y `set_size`
   lo reduce, Slint centra el root (contenido desplazado). El root debe seguir
   al tamaño (p. ej. `height: menu-height`).
