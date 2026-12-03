@@ -12,7 +12,18 @@ use crate::skia_non_docs::SkiaWindowAdapter;
 use smithay_client_toolkit::reexports::calloop::ping::Ping;
 
 thread_local! {
-    pub(crate) static ADAPTERS: RefCell<Vec<Rc<SkiaWindowAdapter>>> = const { RefCell::new(Vec::new()) };
+    /// Adapters waiting for their Slint component.
+    ///
+    /// `WaylandWindow` creation pushes its adapter and the `Component::new()`
+    /// that follows pops it: one adapter per component, in creation order. A
+    /// plain list read with `.last()` would hand a new component the adapter
+    /// of a different (possibly closed) window.
+    static PENDING_ADAPTERS: RefCell<Vec<Rc<SkiaWindowAdapter>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Registers `adapter` for the next `Component::new()` on this thread.
+pub(crate) fn push_pending_adapter(adapter: Rc<SkiaWindowAdapter>) {
+    PENDING_ADAPTERS.with(|adapters| adapters.borrow_mut().push(adapter));
 }
 
 /// Set by [`SlintEventProxy::quit_event_loop`], consumed by the shared event
@@ -29,8 +40,14 @@ impl Default for SlintPlatform {
 
 impl Platform for SlintPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        let adapter = ADAPTERS.with(|v| v.borrow().last().unwrap().clone());
-        Ok(adapter)
+        let adapter = PENDING_ADAPTERS.with(|adapters| adapters.borrow_mut().pop());
+        match adapter {
+            Some(adapter) => Ok(adapter),
+            None => Err("create_window_adapter sin ventana: crea el componente con \
+                 <Win>Wl::spawn (antes del loop) o <Win>Wl::spawn_in_loop (desde \
+                 un callback); un Component::new() suelto no tiene superficie"
+                .into()),
+        }
     }
 
     fn debug_log(&self, arguments: core::fmt::Arguments) {

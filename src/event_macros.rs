@@ -28,6 +28,35 @@ macro_rules! windows {
                         }
                     }
 
+                    /// Spawns the window from a Slint callback (or a timer).
+                    ///
+                    /// Before the loop starts this is a plain `spawn`. While
+                    /// the loop runs the window is created in the next loop
+                    /// tick and `on_ready` receives the wrapper with the
+                    /// component already built. Keep that wrapper alive (the
+                    /// library owns the wayland side until `close`).
+                    pub fn spawn_in_loop<F>(name: &str, window_conf: $crate::configure::WindowConf, on_ready: F)
+                    where
+                        F: FnOnce(Self) + 'static,
+                    {
+                        WaylandWindow::spawn_deferred(name, window_conf, move |way_win| {
+                            on_ready([<$slint_win Wl>] {
+                                ui: $slint_win::new().unwrap(),
+                                way: way_win,
+                            });
+                        });
+                    }
+
+                    /// Closes the window (destroys its layer surface).
+                    pub fn close(&self) {
+                        self.way.close();
+                    }
+
+                    /// Whether the window is still open.
+                    pub fn is_alive(&self) -> bool {
+                        self.way.is_alive()
+                    }
+
                     pub fn hide(&self) {
                         self.way.hide();
                     }

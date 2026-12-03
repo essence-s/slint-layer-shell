@@ -40,9 +40,12 @@
 //! }
 //! ```
 //!
-//! `WinHandle` permite ocultar, mostrar, redimensionar o mover ventanas desde
-//! callbacks de la UI, y `slint::quit_event_loop()` cierra el loop de forma
-//! ordenada.
+//! `WinHandle` permite ocultar, mostrar, redimensionar, mover o cerrar
+//! ventanas desde callbacks de la UI, y `slint::quit_event_loop()` cierra el
+//! loop de forma ordenada. Las ventanas también se pueden crear en caliente
+//! con `<Win>Wl::spawn_in_loop` (o [`wayland_adapter::WaylandWindow::spawn_deferred`]):
+//! la creación se encola en el loop compartido en vez de abrir una segunda
+//! conexión Wayland.
 //!
 //! Requisitos, limitaciones y arquitectura: consulta el `README.md` del
 //! proyecto.

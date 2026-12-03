@@ -119,7 +119,44 @@ entre todas las ventanas. No la dupliques por ventana bajo ninguna circunstancia
 
 ---
 
-## 3. Recetas de debugging
+## 3. Ciclo de vida de ventanas y monitores
+
+- **Id estable.** `windows` es un `Vec<Option<WaylandWindow>>` y cada ventana
+  guarda un `WindowId { index, generation }`. Los huecos se reutilizan y toda
+  búsqueda compara la generación: un `WinHandle` viejo nunca actúa sobre la
+  ventana nueva que ocupe ese slot.
+- **Nunca `spawn` desde un callback.** `run_inner` tiene `App` tomado
+  (`APP.take()`): `WaylandWindow::spawn` paniquea con un mensaje explícito.
+  Usa `WaylandWindow::spawn_deferred` / `<Win>Wl::spawn_in_loop`, que encola en
+  `SPAWN_QUEUE` y deja que `sweep` la drene con `&mut AppData` y
+  `QueueHandle`. El motivo no es estético: `ensure_app` vería `APP == None` y
+  abriría una **segunda** conexión Wayland, con la ventana en un loop que no
+  corre.
+- **Un adapter por componente.** `create_window` empuja el
+  `SkiaWindowAdapter` a `PENDING_ADAPTERS` y el `Component::new()` que viene
+  justo después lo saca con `pop()`. No vuelvas al `.last()` global: una
+  ventana nueva recibiría el adapter de otra (posiblemente cerrada).
+- **Cierre determinista.** `close()` pone `alive=false` (handles y métodos
+  pasan a no-op al instante) y encola `AppData::close_window`, que saca la
+  ventana del vector, destruye el `zwlr_layer_surface_v1` (drop del
+  `LayerSurface`) y el `wp_viewport`, quita la superficie del mapa y limpia
+  teclado/pointer. El rol se destruye antes de soltar el buffer y todo ocurre
+  en un idle: `LayerShellHandler::closed` llega en mitad del dispatch, mutar
+  `windows` ahí es reentrancia.
+- **No iteres `windows` mientras cierras.** Recolecta `WindowId` y cierra
+  después (dentro de un `insert_idle` si vienes de un handler).
+- **Monitores.** `new_output`/`update_output` insertan o renombran en
+  `shared.monitors` (una entrada por `WlOutput`); `output_destroyed` la quita y
+  cierra, desde un idle, las ventanas cuyo `monitor_name` o último
+  `surface_enter` era ese output. El protocolo no tiene `set_output` para una
+  layer surface ya creada: recrearla es la única alternativa y no se hace.
+- **Globals opcionales.** `wp_fractional_scale_v1`, `wp_viewporter` y
+  `wp_cursor_shape_v1` se bindean con `optional_global`. Sin viewporter el
+  buffer se escala con `set_buffer_scale` entero; sin fractional se usa la
+  escala entera del output en `surface_enter`. Prueba ambos caminos con
+  `SLINT_LS_DISABLE_GLOBALS=fractional_scale,viewporter,cursor_shape`.
+
+## 4. Recetas de debugging
 
 ```bash
 # Trazar protocolo completo (buscar errores y orden de eventos)
@@ -149,16 +186,19 @@ Interpretación rápida:
 
 ---
 
-## 4. Verificación obligatoria antes de commit
+## 5. Verificación obligatoria antes de commit
 
 1. `cargo clippy --all-targets` — cero warnings nuevos.
 2. Demo **visible** (confirmación humana: el agente no ve la pantalla).
-3. `DEMO_AUTOTEST=1`: hide/show inmediatos, sin `Protocol error` en stderr.
-4. CPU idle ~0% tras 8 segundos.
+3. `DEMO_AUTOTEST=1`: hide/show, resize y ciclo de vida (crear, cerrar y
+   recrear una ventana) sin `Protocol error` en stderr.
+4. `SLINT_LS_DISABLE_GLOBALS=fractional_scale,viewporter,cursor_shape` con
+   `DEMO_AUTOTEST=1`: arranca y pinta con los fallbacks.
+5. CPU idle ~0% tras 8 segundos.
 
 ---
 
-## 5. Commits
+## 6. Commits
 
 - Conventional commits: tipo en inglés, cuerpo en español (≤72 cols).
 - Cambios internos/rendimiento = `perf`; `feat` solo si la API pública
@@ -167,21 +207,21 @@ Interpretación rápida:
 
 ---
 
-## 6. Mapa del código
+## 7. Mapa del código
 
 | Archivo | Responsabilidad |
 |---|---|
 | `src/lib.rs` | API pública: `windows!`, `shell!`, `run_windows!`, `run_event_loop` |
 | `src/configure.rs` | `WindowConf` + builder (width/height/anchor/margins/layer…) |
 | `src/event_macros.rs` | `windows!` → genera `<Comp>Wl::spawn/hide/toggle…`; `shell!` → además agrupa las ventanas en un struct con `new()`/`run()` |
-| `src/wayland_adapter.rs` | `AppData`/`SharedStates`, `ensure_app`, `create_window`, `WaylandWindow`/`WinHandle`, `render_window`, `sweep`, handlers de capa/escala |
+| `src/wayland_adapter.rs` | `AppData`/`SharedStates`, `ensure_app`, `create_window`, `WindowId`, cierre y spawn diferido, `WaylandWindow`/`WinHandle`, `render_window`, `sweep`, handlers de capa/escala/output |
 | `src/wayland_adapter/win_impl.rs` | Input: pointer/keyboard → `WindowEvent` de slint |
 | `src/wayland_adapter/way_helper.rs` | `set_config`, `PointerState`+cursores, registro del ping de wakeup |
 | `src/wayland_adapter/viewporter.rs` | Escalado por viewport |
 | `src/wayland_adapter/fractional_scaling.rs` | wp_fractional_scale_v1 |
 | `src/skia_non_docs.rs` | `SkiaSoftwareBufferReal` (RenderBuffer, age), `SkiaWindowAdapter` |
-| `src/slint_adapter.rs` | `SlintPlatform`, registro `ADAPTERS`, proxy de eventos slint→calloop |
-| `examples/demo.rs` | Barra + panel flotante; `DEMO_AUTOTEST=1` prueba scripted |
+| `src/slint_adapter.rs` | `SlintPlatform`, pila `PENDING_ADAPTERS` (un adapter por componente), proxy de eventos slint→calloop |
+| `examples/demo.rs` | Barra + panel flotante; `DEMO_AUTOTEST=1` prueba scripted (resize y ciclo de vida) |
 
 Dependencias pinneadas: `slint`/`i-slint-core`/`i-slint-renderer-skia` 1.17,
 `smithay-client-toolkit` 0.20 (calloop vía sus reexports — no añadir calloop
@@ -190,12 +230,15 @@ crate (`~/.cargo/registry/src/.../i-slint-renderer-skia-*/lib.rs`).
 
 ---
 
-## 7. Trampas conocidas
+## 8. Trampas conocidas
 
 - `LoopHandle`/`WinHandle` **no son Send**: closures hacia el loop deben
   quedar en el hilo principal. Para programar acciones usa
   `slint::Timer::single_shot`, no threads + `invoke_from_event_loop`.
 - `SlotPool::create_buffer` asigna slot nuevo en cada llamada (el pool
   crece); no llamarlo en caliente, solo en cambios de escala/tamaño.
+- Sin `wp_viewporter` no hay `destination`: la escala del buffer se redondea a
+  entero y se aplica con `wl_surface.set_buffer_scale`. Toda ruta de render
+  nueva debe respetar las dos ramas (viewport / sin viewport).
 - El timer de slint usa ms enteros (`i_slint_core::animations::Instant`);
   calcular timeouts manualmente, no esperar `Duration` nativo.

@@ -17,16 +17,22 @@ protocolo xdg-shell.
 - Repintado por dirty regions y buffer age (sin repintar toda la superficie).
 - `hide`/`show`, resize, márgenes, anchors, zonas exclusivas, regiones de
   input/opaque y foco de teclado en caliente.
-- Escalado fraccional (`wp_fractional_scale_v1` + `wp_viewport`) y adopción
-  del tamaño que el compositor decida en `configure`.
+- Crear y **cerrar** ventanas en caliente desde callbacks, con ids estables:
+  un `WinHandle` de una ventana cerrada no hace nada.
+- Escalado fraccional (`wp_fractional_scale_v1` + `wp_viewport`), adopción del
+  tamaño que el compositor decida en `configure` y monitores conectados
+  después del arranque.
+- Globals opcionales: sin `wp_fractional_scale_v1`/`wp_viewporter`/`wp_cursor_shape_v1`
+  la ventana sigue funcionando (escala entera, buffer lógico, sin cursor).
 - Sin `unsafe` en el crate.
 
 ## Requisitos
 
 - Linux + Wayland.
 - Compositor con `zwlr_layer_shell_v1` (wlroots, Hyprland, Sway, KDE Plasma…).
-- Globals requeridos actualmente: `wp_fractional_scale_v1`, `wp_viewporter`,
-  `wp_cursor_shape_v1` y `wl_shm`.
+- Globals imprescindibles: `wl_compositor`, `zwlr_layer_shell_v1` y `wl_shm`.
+  `wp_fractional_scale_v1`, `wp_viewporter` y `wp_cursor_shape_v1` son
+  opcionales y tienen fallback.
 - Rust **1.92+** (lo exige Slint 1.17).
 
 Las versiones de Slint (`=1.17.1`) y `smithay-client-toolkit` (`=0.20.0`)
@@ -90,6 +96,36 @@ También se puede usar `windows!` + `WaylandWindow::spawn` + `run_windows!` si
 se prefiere montar las ventanas a mano, o `run_event_loop` con handlers
 propios.
 
+### Ventanas dinámicas
+
+`shell!`/`windows!` generan para cada ventana un `<Win>Wl::spawn_in_loop` que
+se puede llamar desde un callback o un timer sin abrir una segunda conexión
+Wayland: la creación se encola y ocurre en el siguiente tick del loop.
+
+```rust
+// slot: Rc<RefCell<Option<PanelWl>>>  (mantiene vivo el componente)
+PanelWl::spawn_in_loop("mi-panel", panel_conf(), move |win| {
+    let handle = win.get_handler();
+    *slot.borrow_mut() = Some((win, handle));
+});
+
+// Más tarde, desde otro callback:
+handle.close();
+assert!(!handle.is_alive());   // y cualquier acción posterior es no-op
+```
+
+Reglas:
+
+- `WaylandWindow::spawn` / `<Win>Wl::spawn` son síncronos y solo valen
+  **antes** de `run()`; dentro del loop usa `spawn_in_loop` (si llamas al
+  síncrono, paniquea con un mensaje explícito).
+- La ventana la posee la librería: vive hasta `close()` o hasta que el
+  compositor la cierre. El `ComponentHandle` debe seguir vivo mientras quieras
+  dibujarla.
+- `close()` destruye el `zwlr_layer_surface_v1`, su `wp_viewport`, suelta el
+  buffer y limpia el foco de teclado/pointer. Es idempotente y seguro desde
+  callbacks.
+
 ### `WindowConf`
 
 El builder acepta:
@@ -115,9 +151,9 @@ let bar = shell.bar.get_handler();
 shell.panel.on_toggle_bar(move || bar.toggle());
 ```
 
-Métodos: `hide`, `show_again`, `toggle`, `grab_focus`, `remove_focus`,
-`set_size`, `set_margins`, `set_anchor`, `set_exclusive_zone` y las regiones
-`add_/subtract_` de input y opaque.
+Métodos: `hide`, `show_again`, `toggle`, `close`, `is_alive`, `grab_focus`,
+`remove_focus`, `set_size`, `set_margins`, `set_anchor`, `set_exclusive_zone`
+y las regiones `add_/subtract_` de input y opaque.
 
 Para cerrar la aplicación de forma ordenada basta con
 `slint::quit_event_loop()`; el event loop compartido despierta, retorna de
@@ -147,21 +183,28 @@ cargo test --doc
 # Demo visible (barra + panel; requiere un compositor layer-shell)
 cargo run --example demo
 
-# Prueba scripted: hide/show, resize y salida limpia del loop
+# Prueba scripted: hide/show, resize, ventanas dinámicas (crear/cerrar/
+# recrear) y salida limpia del loop
 DEMO_AUTOTEST=1 cargo run --example demo
+
+# Probar los fallbacks sin cambiar de compositor
+SLINT_LS_DISABLE_GLOBALS=fractional_scale,viewporter,cursor_shape \
+  DEMO_AUTOTEST=1 cargo run --example demo
 ```
 
-El CI de GitHub ejecuta formato, clippy y tests.
+`SLINT_LS_DISABLE_GLOBALS` acepta `fractional_scale`, `viewporter` y
+`cursor_shape` separados por comas. El CI de GitHub ejecuta formato, clippy y
+tests.
 
 ## Limitaciones actuales
 
 - El event loop y la plataforma son por proceso; no se pueden tener dos
   instancias independientes.
-- Las ventanas se crean antes de `run()`; crear una ventana nueva desde un
-  callback todavía no está soportado (el `APP` está tomado por el loop).
-- No hay `close()`/destrucción de ventanas: `hide()` las oculta, pero siguen
-  vivas.
 - El tamaño inicial es una petición: si el compositor impone otro tamaño en
   `configure`, se adopta y el buffer se redimensiona.
-- El descubrimiento de monitores y `monitor("…")` se hace al arrancar; el
-  hotplug aún no se refleja en `WindowConf`.
+- Si un monitor desaparece no se puede reasignar su layer surface (el
+  protocolo no tiene `set_output`): las ventanas que pedían ese monitor o que
+  estaban mapeadas en él se cierran. Las demás quedan donde el compositor las
+  reubique dentro del output que les toque.
+- Cada cambio de tamaño/escala crea un slot nuevo en el `SlotPool` (no se
+  reutilizan buffers todavía); el pool crece hasta el pico alcanzado.

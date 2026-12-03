@@ -1,4 +1,8 @@
-use slint_layer_shell::layer_properties::{LayerAnchor, LayerType, WindowConf};
+use slint_layer_shell::{
+    layer_properties::{LayerAnchor, LayerType, WindowConf},
+    wayland_adapter::WinHandle,
+};
+use std::{cell::RefCell, rc::Rc};
 
 slint::slint! {
     export component BarUi inherits Window {
@@ -87,6 +91,19 @@ fn panel_conf() -> WindowConf {
         .unwrap()
 }
 
+// Ventana que el autotest crea y cierra en caliente, sin colisionar con las
+// otras dos.
+fn dynamic_conf() -> WindowConf {
+    WindowConf::builder()
+        .width(260_u32)
+        .height(160_u32)
+        .anchor_1(LayerAnchor::TOP | LayerAnchor::LEFT)
+        .margins(80, 0, 0, 400)
+        .layer_type(LayerType::Overlay)
+        .build()
+        .unwrap()
+}
+
 // Una sola declaración: genera BarUiWl/PanelUiWl, los spawnea y deja
 // `Shell::run` con el event loop compartido.
 slint_layer_shell::shell! {
@@ -137,7 +154,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         });
 
-        slint::Timer::single_shot(std::time::Duration::from_secs(8), || {
+        // Ciclo de vida: crear desde un timer (spawn diferido, el loop ya
+        // corre), cerrar dejando el componente vivo y volver a crear en el
+        // mismo slot liberado.
+        type Dynamic = Rc<RefCell<Option<(PanelUiWl, WinHandle)>>>;
+        let dynamic: Dynamic = Rc::new(RefCell::new(None));
+
+        let spawn_slot = dynamic.clone();
+        slint::Timer::single_shot(std::time::Duration::from_secs(6), move || {
+            log::info!("AUTOTEST: spawning a dynamic window");
+            PanelUiWl::spawn_in_loop("demo-dynamic", dynamic_conf(), move |win| {
+                log::info!("AUTOTEST: dynamic window ready (alive={})", win.is_alive());
+                let handle = win.get_handler();
+                *spawn_slot.borrow_mut() = Some((win, handle));
+            });
+        });
+
+        // Cierra la ventana conservando el componente: la superficie debe
+        // destruirse igualmente y el handle quedar muerto.
+        let close_slot = dynamic.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(6500), move || {
+            let borrowed = close_slot.borrow();
+            if let Some((win, handle)) = borrowed.as_ref() {
+                log::info!("AUTOTEST: closing dynamic window");
+                handle.close();
+                assert!(!handle.is_alive(), "el handle debe morir con close()");
+                // No-op sobre una ventana cerrada (no debe crear ni pintar).
+                handle.set_size(200, 120);
+                handle.toggle();
+                assert!(!win.is_alive(), "la ventana debe estar muerta tras close()");
+            }
+            drop(borrowed);
+            // Suelta el componente: ya no hay ventana Slint a la que dibujar.
+            *close_slot.borrow_mut() = None;
+        });
+
+        let respawn_slot = dynamic.clone();
+        slint::Timer::single_shot(std::time::Duration::from_secs(7), move || {
+            log::info!("AUTOTEST: respawning a dynamic window");
+            PanelUiWl::spawn_in_loop("demo-dynamic-2", dynamic_conf(), move |win| {
+                let handle = win.get_handler();
+                *respawn_slot.borrow_mut() = Some((win, handle));
+            });
+        });
+
+        let final_slot = dynamic.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(7800), move || {
+            if let Some((_, handle)) = final_slot.borrow().as_ref() {
+                log::info!("AUTOTEST: closing respawned window");
+                handle.close();
+            }
+            *final_slot.borrow_mut() = None;
+        });
+
+        slint::Timer::single_shot(std::time::Duration::from_secs(9), || {
             log::info!("AUTOTEST: quitting shared event loop");
             slint::quit_event_loop().unwrap();
         });

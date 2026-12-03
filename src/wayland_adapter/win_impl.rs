@@ -96,6 +96,7 @@ impl PointerHandler for AppData {
                     log::info!("Pointer entered {}", inner.span);
                     self.shared.pointer_state.last_cursor_enter_serial = Some(serial);
                     self.shared.pointer_state.pointer = Some(pointer.clone());
+                    self.shared.pointer_state.hovered = Some(event.surface.clone());
                 }
                 PointerEventKind::Leave { .. } => {
                     log::info!("Pointer left {}", inner.span);
@@ -106,6 +107,7 @@ impl PointerHandler for AppData {
                         .unwrap();
                     self.shared.pointer_state.last_cursor_enter_serial = None;
                     self.shared.pointer_state.pointer = None;
+                    self.shared.pointer_state.hovered = None;
                 }
                 PointerEventKind::Motion { .. } => {
                     inner
@@ -192,8 +194,8 @@ impl KeyboardHandler for AppData {
         _keysyms: &[smithay_client_toolkit::seat::keyboard::Keysym],
     ) {
         self.keyboard_focus = self.surfaces.get(surface).copied();
-        if let Some(idx) = self.keyboard_focus
-            && let Some(win) = self.windows.get(idx)
+        if let Some(id) = self.keyboard_focus
+            && let Some(win) = self.window(id)
         {
             log::info!("Keyboard entered {}", win.0.span);
         }
@@ -274,10 +276,10 @@ impl KeyboardHandler for AppData {
 }
 
 fn dispatch_key(data: &mut AppData, event: WindowEvent) {
-    let Some(idx) = data.keyboard_focus else {
+    let Some(id) = data.keyboard_focus else {
         return;
     };
-    if let Some(win) = data.windows.get(idx) {
+    if let Some(win) = data.window(id) {
         // The compositor may not have sent keyboard `leave` yet after a hide;
         // never deliver keys to a window that is no longer visible.
         if win.0.is_hidden.get() {

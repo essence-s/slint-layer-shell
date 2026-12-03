@@ -1,4 +1,3 @@
-use crate::wayland_adapter::fractional_scaling::FractionalScale;
 use smithay_client_toolkit::{
     globals::GlobalData,
     reexports::{
@@ -19,8 +18,6 @@ pub struct ViewporterState {
 #[derive(Debug)]
 pub struct Viewport {
     viewport: WpViewport,
-    #[allow(dead_code)]
-    fractional_scale: FractionalScale,
 }
 
 impl ViewporterState {
@@ -39,7 +36,6 @@ impl ViewporterState {
         &self,
         surface: &WlSurface,
         queue_handle: &QueueHandle<State>,
-        fractional_scale: FractionalScale,
     ) -> Viewport
     where
         State: Dispatch<WpViewport, GlobalData> + 'static,
@@ -48,7 +44,6 @@ impl ViewporterState {
             viewport: self
                 .viewporter
                 .get_viewport(surface, queue_handle, GlobalData),
-            fractional_scale,
         }
     }
 }

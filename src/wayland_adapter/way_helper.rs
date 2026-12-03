@@ -9,7 +9,7 @@ use smithay_client_toolkit::{
         calloop::{LoopHandle, ping::PingSource},
         client::{
             QueueHandle,
-            protocol::{wl_pointer, wl_region::WlRegion},
+            protocol::{wl_pointer, wl_region::WlRegion, wl_surface},
         },
     },
     seat::{
@@ -128,9 +128,21 @@ pub(crate) struct PointerState {
     pub pointer: Option<wl_pointer::WlPointer>,
     pub current_wayland_cursor: MouseCursor,
     pub last_cursor_enter_serial: Option<u32>,
+    /// Surface the pointer is currently on. Used to drop the stale enter
+    /// serial when that window is closed (the compositor's `leave` may never
+    /// reach us once the surface is destroyed).
+    pub hovered: Option<wl_surface::WlSurface>,
 }
 
 impl PointerState {
+    /// Forgets the pointer if it was on `surface`.
+    pub fn clear_if_hovered(&mut self, surface: &wl_surface::WlSurface) {
+        if self.hovered.as_ref() == Some(surface) {
+            self.hovered = None;
+            self.last_cursor_enter_serial = None;
+        }
+    }
+
     pub fn update_cursor(
         &mut self,
         cursor_shape: &CursorShapeManager,
