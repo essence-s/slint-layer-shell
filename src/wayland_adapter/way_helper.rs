@@ -6,11 +6,7 @@ use i_slint_core::items::MouseCursor;
 use slint::{SharedString, platform::Key};
 use smithay_client_toolkit::{
     reexports::{
-        calloop::{
-            Interest, Mode, PostAction,
-            generic::Generic,
-            LoopHandle,
-        },
+        calloop::{LoopHandle, ping::PingSource},
         client::{
             QueueHandle,
             protocol::{wl_pointer, wl_region::WlRegion},
@@ -20,10 +16,7 @@ use smithay_client_toolkit::{
         keyboard::{KeyEvent, Keysym},
         pointer::cursor_shape::CursorShapeManager,
     },
-    shell::{wlr_layer::LayerSurface, WaylandSurface},
-};
-use std::{
-    os::unix::io::{BorrowedFd, RawFd},
+    shell::{WaylandSurface, wlr_layer::LayerSurface},
 };
 
 pub(super) fn set_config(
@@ -151,12 +144,10 @@ impl PointerState {
             if mouse_cursor == MouseCursor::None {
                 pointer.set_cursor(serial, None, 0, 0);
             } else {
-                cursor_shape
-                    .get_shape_device(pointer, queue)
-                    .set_shape(
-                        serial,
-                        slint_to_wl_cursor_mapping::mouse_cursor_to_shape(mouse_cursor),
-                    );
+                cursor_shape.get_shape_device(pointer, queue).set_shape(
+                    serial,
+                    slint_to_wl_cursor_mapping::mouse_cursor_to_shape(mouse_cursor),
+                );
             }
             self.current_wayland_cursor = mouse_cursor;
         }
@@ -165,20 +156,14 @@ impl PointerState {
 
 pub(crate) fn set_event_sources(
     handle: LoopHandle<'static, AppData>,
-    eventfd_fd: RawFd,
+    ping_source: PingSource,
     qh: Qh,
 ) {
     handle
-        .insert_source(
-            Generic::new(unsafe { BorrowedFd::borrow_raw(eventfd_fd) }, Interest::READ, Mode::Level),
-            move |_, _, data: &mut AppData| {
-                let mut buf = [0u8; 8];
-                unsafe {
-                    libc::read(eventfd_fd, buf.as_mut_ptr() as *mut libc::c_void, 8);
-                }
-                data.sweep(&qh);
-                Ok(PostAction::Continue)
-            },
-        )
+        .insert_source(ping_source, move |(), _, data: &mut AppData| {
+            // One ping may aggregate several queued slint tasks: sweep drains
+            // the queue, runs timers/animations and paints dirty windows.
+            data.sweep(&qh);
+        })
         .unwrap();
 }

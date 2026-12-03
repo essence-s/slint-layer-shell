@@ -2,13 +2,19 @@
 name = "slint-layer-shell"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.92"
+description = "Slint platform for Wayland layer-shell with a single shared event loop"
+readme = "README.md"
+keywords = ["slint", "wayland", "layer-shell", "gui", "desktop"]
+categories = ["gui"]
 
 [dependencies]
-slint = { version = "1.17.0", default-features = false, features = ["renderer-skia", "compat-1-2"] }
-i-slint-core = { version = "1.17.0", default-features = false }
-i-slint-renderer-skia = { version = "1.17.0", default-features = false }
-smithay-client-toolkit = { version = "0.20.0", default-features = false, features = ["xkbcommon", "calloop"] }
-libc = "0.2"
+# Pinned exactly: this crate uses internal Slint APIs (Skia renderer,
+# dirty regions), so a semver-compatible update can break the build.
+slint = { version = "=1.17.1", default-features = false, features = ["renderer-skia", "compat-1-2"] }
+i-slint-core = { version = "=1.17.1", default-features = false }
+i-slint-renderer-skia = { version = "=1.17.1", default-features = false }
+smithay-client-toolkit = { version = "=0.20.0", default-features = false, features = ["xkbcommon", "calloop"] }
 paste = "1.0"
 log = "0.4"
 

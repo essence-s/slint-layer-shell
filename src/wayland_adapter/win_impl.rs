@@ -37,7 +37,10 @@ impl TouchHandler for AppData {
         _id: i32,
         _position: (f64, f64),
     ) {
-        log::info!("Down event from touch ({})", self.surfaces.contains_key(&surface));
+        log::info!(
+            "Down event from touch ({})",
+            self.surfaces.contains_key(&surface)
+        );
     }
 
     fn motion(
@@ -72,13 +75,7 @@ impl TouchHandler for AppData {
     ) {
     }
 
-    fn cancel(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _touch: &wl_touch::WlTouch,
-    ) {
-    }
+    fn cancel(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _touch: &wl_touch::WlTouch) {}
 }
 
 impl PointerHandler for AppData {
@@ -90,7 +87,9 @@ impl PointerHandler for AppData {
         events: &[smithay_client_toolkit::seat::pointer::PointerEvent],
     ) {
         for event in events {
-            let Some(win) = self.window_for(&event.surface) else { continue };
+            let Some(win) = self.window_for(&event.surface) else {
+                continue;
+            };
             let inner = &*win.0;
             match event.kind {
                 PointerEventKind::Enter { serial } => {
@@ -220,7 +219,12 @@ impl KeyboardHandler for AppData {
         _serial: u32,
         event: KeyEvent,
     ) {
-        dispatch_key(self, WindowEvent::KeyPressed { text: get_string(event) });
+        dispatch_key(
+            self,
+            WindowEvent::KeyPressed {
+                text: get_string(event),
+            },
+        );
     }
 
     fn repeat_key(
@@ -231,7 +235,12 @@ impl KeyboardHandler for AppData {
         _serial: u32,
         event: KeyEvent,
     ) {
-        dispatch_key(self, WindowEvent::KeyPressed { text: get_string(event) });
+        dispatch_key(
+            self,
+            WindowEvent::KeyPressed {
+                text: get_string(event),
+            },
+        );
     }
 
     fn release_key(
@@ -242,7 +251,12 @@ impl KeyboardHandler for AppData {
         _serial: u32,
         event: KeyEvent,
     ) {
-        dispatch_key(self, WindowEvent::KeyReleased { text: get_string(event) });
+        dispatch_key(
+            self,
+            WindowEvent::KeyReleased {
+                text: get_string(event),
+            },
+        );
     }
 
     fn update_modifiers(
@@ -260,8 +274,15 @@ impl KeyboardHandler for AppData {
 }
 
 fn dispatch_key(data: &mut AppData, event: WindowEvent) {
-    let Some(idx) = data.keyboard_focus else { return };
+    let Some(idx) = data.keyboard_focus else {
+        return;
+    };
     if let Some(win) = data.windows.get(idx) {
+        // The compositor may not have sent keyboard `leave` yet after a hide;
+        // never deliver keys to a window that is no longer visible.
+        if win.0.is_hidden.get() {
+            return;
+        }
         win.0.adapter.try_dispatch_event(event).unwrap();
     }
 }
@@ -283,7 +304,11 @@ impl SeatHandler for AppData {
         capability: Capability,
     ) {
         if capability == Capability::Keyboard {
-            if let Ok(keyboard) = self.shared.seat_state.get_keyboard(qh, &_seat, None::<RMLVO>) {
+            if let Ok(keyboard) = self
+                .shared
+                .seat_state
+                .get_keyboard(qh, &_seat, None::<RMLVO>)
+            {
                 self.shared.keyboard_state = Some(keyboard);
             }
         } else if capability == Capability::Pointer {

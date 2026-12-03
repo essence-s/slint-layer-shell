@@ -1,6 +1,10 @@
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
 use std::cell::Cell;
 
+/// Configuration of one layer surface.
+///
+/// Build it with [`WindowConf::builder`]. `width` and `height` are logical
+/// pixels and are required; the compositor may still adjust the final size.
 #[derive(Debug, Clone)]
 pub struct WindowConf {
     pub width: u32,
@@ -15,11 +19,13 @@ pub struct WindowConf {
 }
 
 impl WindowConf {
+    /// Starts building a [`WindowConf`].
     pub fn builder() -> WindowConfBuilder {
         WindowConfBuilder::default()
     }
 }
 
+/// Builder for [`WindowConf`].
 #[derive(Default)]
 pub struct WindowConfBuilder {
     max_width: u32,
@@ -94,6 +100,7 @@ impl WindowConfBuilder {
         self
     }
 
+    /// Validates the configuration and builds the final [`WindowConf`].
     pub fn build(&self) -> Result<WindowConf, Box<dyn std::error::Error>> {
         Ok(WindowConf {
             width: if self.max_width != 0 {
@@ -117,5 +124,49 @@ impl WindowConfBuilder {
             monitor_name: self.monitor_name.clone(),
             natural_scroll: self.natural_scroll,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_rejects_missing_or_zero_size() {
+        assert!(WindowConf::builder().height(10_u32).build().is_err());
+        assert!(WindowConf::builder().width(10_u32).build().is_err());
+        assert!(
+            WindowConf::builder()
+                .width(0_u32)
+                .height(10_u32)
+                .build()
+                .is_err()
+        );
+        assert!(
+            WindowConf::builder()
+                .width(10_u32)
+                .height(0_u32)
+                .build()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn builder_defaults() {
+        let conf = WindowConf::builder()
+            .width(320_u32)
+            .height(24_u32)
+            .build()
+            .unwrap();
+
+        assert_eq!(conf.width, 320);
+        assert_eq!(conf.height, 24);
+        assert_eq!(conf.layer_type, Layer::Top);
+        assert_eq!(conf.margin, (0, 0, 0, 0));
+        assert_eq!(conf.board_interactivity.get(), KeyboardInteractivity::None);
+        assert_eq!(conf.exclusive_zone, None);
+        assert_eq!(conf.monitor_name, None);
+        assert!(!conf.natural_scroll);
+        assert!(conf.anchor.iter().all(Option::is_none));
     }
 }

@@ -15,7 +15,7 @@ entre todas las ventanas. No la dupliques por ventana bajo ninguna circunstancia
 - **Un solo** `Connection` wayland, un **solo** `EventLoop` de calloop y un
   **solo** `SkiaSharedContext`, viviendo en `AppData` dentro del thread-local `APP`.
 - `ensure_app()` inicializa todo una vez; es idempotente.
-- `SLINT_EVENTS` (cola de tareas) y `SLINT_EVENTFD` (fd de despertar) son
+- `SLINT_EVENTS` (cola de tareas) y `SLINT_PING` (wakeup de calloop) son
   thread-locals **separados de `APP`**: `proxy_handles()` se llama desde
   `set_platform()` mientras `APP` está prestado — no puede tocar `APP`.
 - Flujo del bucle principal (`run_inner`):
@@ -173,7 +173,7 @@ Interpretación rápida:
 | `src/event_macros.rs` | `windows!` → genera `<Comp>Wl::spawn/hide/toggle…`; `shell!` → además agrupa las ventanas en un struct con `new()`/`run()` |
 | `src/wayland_adapter.rs` | `AppData`/`SharedStates`, `ensure_app`, `create_window`, `WaylandWindow`/`WinHandle`, `render_window`, `sweep`, handlers de capa/escala |
 | `src/wayland_adapter/win_impl.rs` | Input: pointer/keyboard → `WindowEvent` de slint |
-| `src/wayland_adapter/way_helper.rs` | `set_config`, `PointerState`+cursores, registro del source eventfd |
+| `src/wayland_adapter/way_helper.rs` | `set_config`, `PointerState`+cursores, registro del ping de wakeup |
 | `src/wayland_adapter/viewporter.rs` | Escalado por viewport |
 | `src/wayland_adapter/fractional_scaling.rs` | wp_fractional_scale_v1 |
 | `src/skia_non_docs.rs` | `SkiaSoftwareBufferReal` (RenderBuffer, age), `SkiaWindowAdapter` |

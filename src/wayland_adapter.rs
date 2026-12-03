@@ -2,9 +2,11 @@ use crate::{
     WindowHandler,
     configure::WindowConf,
     skia_non_docs::SkiaWindowAdapter,
-    slint_adapter::{ADAPTERS, SlintPlatform},
+    slint_adapter::{ADAPTERS, QUIT_REQUESTED, SlintPlatform},
     wayland_adapter::{
-        fractional_scaling::{FractionalScaleHandler, FractionalScaleState, delegate_fractional_scale},
+        fractional_scaling::{
+            FractionalScaleHandler, FractionalScaleState, delegate_fractional_scale,
+        },
         viewporter::{Viewport, ViewporterState, delegate_viewporter},
         way_helper::{PointerState, set_config, set_event_sources},
     },
@@ -19,17 +21,12 @@ use smithay_client_toolkit::{
     delegate_registry, delegate_seat, delegate_shm, delegate_touch,
     output::{OutputHandler, OutputState},
     reexports::{
-        calloop::{EventLoop, LoopHandle},
+        calloop::{EventLoop, LoopHandle, ping::Ping},
         calloop_wayland_source::WaylandSource,
         client::{
             Connection, QueueHandle,
             globals::registry_queue_init,
-            protocol::{
-                wl_keyboard::WlKeyboard,
-                wl_output,
-                wl_shm,
-                wl_surface,
-            },
+            protocol::{wl_keyboard::WlKeyboard, wl_output, wl_shm, wl_surface},
         },
     },
     registry::{ProvidesRegistryState, RegistryState},
@@ -41,18 +38,14 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
     },
-    shm::{
-        Shm, ShmHandler,
-        slot::SlotPool,
-    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
 };
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     error::Error,
-    os::unix::io::RawFd,
     rc::Rc,
-    sync::{Arc, Mutex, Once},
+    sync::{Arc, Mutex, Once, atomic::Ordering},
 };
 
 mod fractional_scaling;
@@ -69,20 +62,25 @@ pub(crate) type Qh = QueueHandle<AppData>;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    /// Slint task queue + wakeup fd, deliberately stored OUTSIDE `App`:
+    /// Slint task queue + wakeup handle, deliberately stored OUTSIDE `App`:
     /// the slint platform creates its event proxy during `set_platform()`,
     /// which happens *inside* `ensure_app()` while `APP` is already
     /// mutably borrowed.
     static SLINT_EVENTS: SlintTaskQueue = Arc::new(Mutex::new(Vec::new()));
-    static SLINT_EVENTFD: Cell<RawFd> = const { Cell::new(-1) };
+    static SLINT_PING: RefCell<Option<Ping>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn slint_task_queue() -> SlintTaskQueue {
     SLINT_EVENTS.with(|q| q.clone())
 }
 
-pub(crate) fn slint_eventfd() -> RawFd {
-    SLINT_EVENTFD.with(Cell::get)
+pub(crate) fn slint_ping() -> Ping {
+    SLINT_PING.with(|p| {
+        p.borrow()
+            .as_ref()
+            .expect("slint-layer-shell app must be initialized")
+            .clone()
+    })
 }
 
 struct App {
@@ -121,6 +119,10 @@ pub(crate) struct SharedStates {
     pub(crate) keyboard_state: Option<WlKeyboard>,
 }
 
+/// Handle to a layer-shell surface and its Slint window.
+///
+/// Cloning is cheap (`Rc`); the window stays alive while any clone exists or
+/// while it remains registered in the shared event loop.
 #[derive(Clone)]
 pub struct WaylandWindow(pub(crate) Rc<WaylandWindowInner>);
 
@@ -181,16 +183,15 @@ fn ensure_app() {
         let shm = Shm::bind(&globals, &qh).expect("wl_shm is not available");
         let cursor_manager =
             CursorShapeManager::bind(&globals, &qh).expect("cursor shape is not available");
-        let fractional_scale = FractionalScaleState::bind(&globals, &qh)
-            .expect("Fractional Scale couldn't be set");
+        let fractional_scale =
+            FractionalScaleState::bind(&globals, &qh).expect("Fractional Scale couldn't be set");
         let viewporter_state =
             ViewporterState::bind(&globals, &qh).expect("Couldn't set viewporter");
 
-        let eventfd_fd = unsafe { libc::eventfd(0, libc::EFD_SEMAPHORE | libc::EFD_NONBLOCK) };
-        if eventfd_fd == -1 {
-            panic!("eventfd creation failed: {}", std::io::Error::last_os_error());
-        }
-        SLINT_EVENTFD.with(|c| c.set(eventfd_fd));
+        let (slint_ping, ping_source) =
+            smithay_client_toolkit::reexports::calloop::ping::make_ping()
+                .expect("Failed to create the slint wakeup source");
+        SLINT_PING.with(|p| *p.borrow_mut() = Some(slint_ping));
 
         let mut data = AppData {
             shared: SharedStates {
@@ -220,7 +221,7 @@ fn ensure_app() {
 
         let event_loop: EventLoop<'static, AppData> =
             EventLoop::try_new().expect("Failed to initialize the event loop!");
-        set_event_sources(event_loop.handle(), eventfd_fd, qh.clone());
+        set_event_sources(event_loop.handle(), ping_source, qh.clone());
 
         // Discover outputs once with a single roundtrip.
         if event_queue.roundtrip(&mut data).is_ok() {
@@ -249,15 +250,25 @@ fn ensure_app() {
             }
         });
 
-        *slot = Some(App { event_loop, data, qh });
+        *slot = Some(App {
+            event_loop,
+            data,
+            qh,
+        });
     });
 }
 
 impl WaylandWindow {
+    /// Creates the layer surface, its SHM buffer and the Skia adapter.
+    ///
+    /// Must be called on the thread that will run the event loop, before
+    /// [`run_event_loop`](crate::run_event_loop) starts.
     pub fn spawn(name: &str, window_conf: WindowConf) -> Self {
         ensure_app();
         APP.with_borrow_mut(|slot| {
-            let app = slot.as_mut().expect("slint-layer-shell app must be initialized");
+            let app = slot
+                .as_mut()
+                .expect("slint-layer-shell app must be initialized");
             Self::create_window(app, name.to_string(), window_conf)
         })
     }
@@ -287,8 +298,11 @@ impl WaylandWindow {
             target_output.as_ref(),
         );
 
-        let fractional_scale =
-            app.data.shared.fractional_scale.get_scale(layer.wl_surface(), &qh);
+        let fractional_scale = app
+            .data
+            .shared
+            .fractional_scale
+            .get_scale(layer.wl_surface(), &qh);
         let viewport = app.data.shared.viewporter_state.get_viewport(
             layer.wl_surface(),
             &qh,
@@ -296,11 +310,15 @@ impl WaylandWindow {
         );
 
         let stride = width as i32 * 4;
-        let mut pool =
-            SlotPool::new((width * height * 4) as usize, &app.data.shared.shm)
-                .expect("Failed to create pool");
+        let mut pool = SlotPool::new((width * height * 4) as usize, &app.data.shared.shm)
+            .expect("Failed to create pool");
         let (way_pri_buffer, _) = pool
-            .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+            .create_buffer(
+                width as i32,
+                height as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            )
             .expect("Creating Buffer");
         let primary_slot = way_pri_buffer.slot();
 
@@ -350,6 +368,10 @@ impl WaylandWindow {
         win
     }
 
+    /// Detaches the buffer and hides the layer surface.
+    ///
+    /// The window keeps its buffer and config; [`Self::show_again`] re-applies
+    /// the layer state and waits for a fresh configure before painting.
     pub fn hide(&self) {
         let inner = &*self.0;
         if !inner.is_hidden.replace(true) {
@@ -360,6 +382,7 @@ impl WaylandWindow {
         }
     }
 
+    /// Maps the layer surface again after [`Self::hide`].
     pub fn show_again(&self) {
         let inner = &*self.0;
         if inner.is_hidden.replace(false) {
@@ -382,6 +405,7 @@ impl WaylandWindow {
         }
     }
 
+    /// Hides the window if visible, shows it again otherwise.
     pub fn toggle(&self) {
         log::info!("Win: view toggled {}", self.0.span);
         if self.0.is_hidden.get() {
@@ -391,43 +415,63 @@ impl WaylandWindow {
         }
     }
 
+    /// Adds a rectangle to the input region (surface-local logical px).
     pub fn add_input_region(&self, x: i32, y: i32, width: i32, height: i32) {
         let inner = &*self.0;
         log::info!(
             "Win: {} input region added: [x: {}, y: {}, width: {}, height: {}]",
-            inner.span, x, y, width, height
+            inner.span,
+            x,
+            y,
+            width,
+            height
         );
         inner.input_region.add(x, y, width, height);
         inner.input_region_custom.set(true);
         self.apply_regions_and_commit();
     }
 
+    /// Removes a rectangle from the input region.
     pub fn subtract_input_region(&self, x: i32, y: i32, width: i32, height: i32) {
         let inner = &*self.0;
         log::info!(
             "Win: {} input region removed: [x: {}, y: {}, width: {}, height: {}]",
-            inner.span, x, y, width, height
+            inner.span,
+            x,
+            y,
+            width,
+            height
         );
         inner.input_region.subtract(x, y, width, height);
         inner.input_region_custom.set(true);
         self.apply_regions_and_commit();
     }
 
+    /// Adds a rectangle to the opaque region (surface-local logical px).
     pub fn add_opaque_region(&self, x: i32, y: i32, width: i32, height: i32) {
         let inner = &*self.0;
         log::info!(
             "Win: {} opaque region added: [x: {}, y: {}, width: {}, height: {}]",
-            inner.span, x, y, width, height
+            inner.span,
+            x,
+            y,
+            width,
+            height
         );
         inner.opaque_region.add(x, y, width, height);
         self.apply_regions_and_commit();
     }
 
+    /// Removes a rectangle from the opaque region.
     pub fn subtract_opaque_region(&self, x: i32, y: i32, width: i32, height: i32) {
         let inner = &*self.0;
         log::info!(
             "Win: {} opaque region removed: [x: {}, y: {}, width: {}, height: {}]",
-            inner.span, x, y, width, height
+            inner.span,
+            x,
+            y,
+            width,
+            height
         );
         inner.opaque_region.subtract(x, y, width, height);
         self.apply_regions_and_commit();
@@ -447,31 +491,46 @@ impl WaylandWindow {
         inner.layer.commit();
     }
 
+    /// Requests exclusive keyboard interactivity for this layer.
     pub fn grab_focus(&self) {
         let inner = &*self.0;
         if !inner.is_hidden.get()
             && inner.config.borrow().board_interactivity.get() != KeyboardInteractivity::Exclusive
         {
-            inner.config.borrow().board_interactivity.set(KeyboardInteractivity::Exclusive);
-            inner.layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            inner
+                .config
+                .borrow()
+                .board_interactivity
+                .set(KeyboardInteractivity::Exclusive);
+            inner
+                .layer
+                .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
             // Keyboard interactivity is layer state -> wait for re-configure.
             inner.configured.set(false);
             inner.layer.commit();
         }
     }
 
+    /// Restores keyboard interactivity to `None`.
     pub fn remove_focus(&self) {
         let inner = &*self.0;
         if !inner.is_hidden.get()
             && inner.config.borrow().board_interactivity.get() != KeyboardInteractivity::None
         {
-            inner.config.borrow().board_interactivity.set(KeyboardInteractivity::None);
-            inner.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            inner
+                .config
+                .borrow()
+                .board_interactivity
+                .set(KeyboardInteractivity::None);
+            inner
+                .layer
+                .set_keyboard_interactivity(KeyboardInteractivity::None);
             inner.configured.set(false);
             inner.layer.commit();
         }
     }
 
+    /// Reserves `val` logical px at the anchored edge.
     pub fn set_exclusive_zone(&self, val: i32) {
         let inner = &*self.0;
         inner.config.borrow_mut().exclusive_zone = Some(val);
@@ -516,12 +575,7 @@ impl WaylandWindow {
         let inner = &*self.0;
         {
             let mut config = inner.config.borrow_mut();
-            let current = config
-                .anchor
-                .iter()
-                .flatten()
-                .copied()
-                .reduce(|a, b| a | b);
+            let current = config.anchor.iter().flatten().copied().reduce(|a, b| a | b);
             if current == Some(anchor) {
                 return;
             }
@@ -588,9 +642,11 @@ impl WaylandWindow {
             inner.layer.commit();
         }
         // El adaptador rehace el buffer y avisa a Slint del tamaño nuevo.
-        inner.adapter.set_size(slint::WindowSize::Physical(
-            slint::PhysicalSize::new(phys_w, phys_h),
-        ));
+        inner
+            .adapter
+            .set_size(slint::WindowSize::Physical(slint::PhysicalSize::new(
+                phys_w, phys_h,
+            )));
 
         // El buffer se dibuja a resolución física pero el surface mide en
         // lógicos: el viewport es lo que encoge el buffer al tamaño del
@@ -618,21 +674,29 @@ impl WaylandWindow {
         inner.layer.commit();
     }
 
+    /// Returns a cloneable handle that queues window actions on the shared
+    /// event loop.
     pub fn get_handler(&self) -> WinHandle {
         log::info!("Win: {} handle provided.", self.0.span);
-        WinHandle { handle: self.0.loop_handle.clone(), idx: self.0.id }
+        WinHandle {
+            handle: self.0.loop_handle.clone(),
+            idx: self.0.id,
+        }
     }
 
+    /// Layer namespace passed to the compositor at creation.
     pub fn layer_name(&self) -> &str {
         &self.0.layer_name
     }
 
+    /// Human-readable name used for logs and handlers.
     pub fn span(&self) -> &str {
         &self.0.span
     }
 
+    /// Whether the layer is currently mapped (the inverse of `is_hidden`).
     pub fn is_visible(&self) -> bool {
-        self.0.is_hidden.get()
+        !self.0.is_hidden.get()
     }
 }
 
@@ -673,7 +737,9 @@ impl AppData {
     /// frame-callback chain is only kept alive while animations/timers are
     /// active, so an idle desktop shell costs zero wakeups.
     fn render_window(&mut self, idx: usize, qh: &Qh) {
-        let Some(win) = self.windows.get(idx) else { return };
+        let Some(win) = self.windows.get(idx) else {
+            return;
+        };
         let inner = &*win.0;
 
         if inner.is_hidden.get() || !inner.configured.get() {
@@ -717,7 +783,9 @@ impl AppData {
         }
 
         let buffer = inner.adapter.buffer.borrow();
-        let Some(buffer) = buffer.as_ref() else { return };
+        let Some(buffer) = buffer.as_ref() else {
+            return;
+        };
         surface.attach(Some(buffer.wl_buffer()), 0, 0);
 
         // Pacing: every real commit requests exactly one frame callback, so the
@@ -735,7 +803,9 @@ impl AppData {
     }
 
     fn window_for(&self, surface: &wl_surface::WlSurface) -> Option<&WaylandWindow> {
-        self.surfaces.get(surface).and_then(|idx| self.windows.get(*idx))
+        self.surfaces
+            .get(surface)
+            .and_then(|idx| self.windows.get(*idx))
     }
 }
 
@@ -744,9 +814,15 @@ pub(crate) fn start_event_loop(
 ) -> Result<(), Box<dyn Error>> {
     ensure_app();
     APP.with_borrow_mut(|slot| {
-        let mut app = slot.take().expect("slint-layer-shell app must be initialized");
+        let mut app = slot
+            .take()
+            .expect("slint-layer-shell app must be initialized");
         let result = {
-            let App { event_loop, data, qh } = &mut app;
+            let App {
+                event_loop,
+                data,
+                qh,
+            } = &mut app;
             run_inner(event_loop, data, qh, handlers)
         };
         *slot = Some(app);
@@ -765,8 +841,10 @@ fn run_inner(
         // no polling, no fixed 16ms spin.
         // `TimerList` no contempla animaciones activas: mientras alguna corra,
         // despertar ~60Hz para avanzarla aunque no haya timer pendiente.
-        let animating =
-            data.windows.iter().any(|w| w.0.adapter.window.has_active_animations());
+        let animating = data
+            .windows
+            .iter()
+            .any(|w| w.0.adapter.window.has_active_animations());
         let poll = std::time::Duration::from_millis(16);
         let timeout = TimerList::next_timeout().map(|deadline| {
             let now = i_slint_core::animations::Instant::now();
@@ -795,9 +873,22 @@ fn run_inner(
         for handler in handlers.iter_mut() {
             handler.on_call()?;
         }
+        // `slint::quit_event_loop()` (or the platform proxy) sets this flag
+        // and pings the loop, so a blocked `dispatch` wakes up here and the
+        // shared loop returns cleanly to the caller.
+        if QUIT_REQUESTED.swap(false, Ordering::AcqRel) {
+            log::info!("slint-layer-shell: event loop quit requested");
+            return Ok(());
+        }
     }
 }
 
+/// Cloneable handle to a spawned window.
+///
+/// Every action is queued as an `insert_idle` callback and executed by the
+/// shared event loop, so it is safe to call from Slint callbacks. Unlike
+/// [`WaylandWindow`], it does not borrow the window; if the loop has not
+/// started yet, the actions run as soon as it does.
 #[derive(Clone, Debug)]
 pub struct WinHandle {
     pub(crate) handle: LoopHandle<'static, AppData>,
@@ -818,42 +909,72 @@ impl WinHandle {
         });
     }
 
+    /// Hides the window and drops any keyboard focus it held.
     pub fn hide(&self) {
-        self.with_window(WaylandWindow::hide);
+        let idx = self.idx;
+        self.handle.insert_idle(move |data: &mut AppData| {
+            if let Some(win) = data.windows.get(idx) {
+                win.hide();
+            }
+            // A hidden layer can still be the keyboard focus target until the
+            // compositor sends `leave`; drop it now so no key reaches a window
+            // the user can no longer see.
+            if data.keyboard_focus == Some(idx) {
+                data.keyboard_focus = None;
+            }
+        });
     }
 
+    /// Shows a hidden window again.
     pub fn show_again(&self) {
         self.with_window(WaylandWindow::show_again);
     }
 
+    /// Toggles visibility.
     pub fn toggle(&self) {
-        self.with_window(WaylandWindow::toggle);
+        let idx = self.idx;
+        self.handle.insert_idle(move |data: &mut AppData| {
+            let Some(win) = data.windows.get(idx) else {
+                return;
+            };
+            win.toggle();
+            if !win.is_visible() {
+                data.keyboard_focus = None;
+            }
+        });
     }
 
+    /// Requests exclusive keyboard interactivity.
     pub fn grab_focus(&self) {
         self.with_window(WaylandWindow::grab_focus);
     }
 
+    /// Restores keyboard interactivity to `None`.
     pub fn remove_focus(&self) {
         self.with_window(WaylandWindow::remove_focus);
     }
 
+    /// Adds a rectangle to the input region.
     pub fn add_input_region(&self, x: i32, y: i32, width: i32, height: i32) {
         self.with_window(move |win| win.add_input_region(x, y, width, height));
     }
 
+    /// Removes a rectangle from the input region.
     pub fn subtract_input_region(&self, x: i32, y: i32, width: i32, height: i32) {
         self.with_window(move |win| win.subtract_input_region(x, y, width, height));
     }
 
+    /// Adds a rectangle to the opaque region.
     pub fn add_opaque_region(&self, x: i32, y: i32, width: i32, height: i32) {
         self.with_window(move |win| win.add_opaque_region(x, y, width, height));
     }
 
+    /// Removes a rectangle from the opaque region.
     pub fn subtract_opaque_region(&self, x: i32, y: i32, width: i32, height: i32) {
         self.with_window(move |win| win.subtract_opaque_region(x, y, width, height));
     }
 
+    /// Reserves `val` logical px at the anchored edge.
     pub fn set_exclusive_zone(&self, val: i32) {
         self.with_window(move |win| win.set_exclusive_zone(val));
     }
@@ -1006,7 +1127,9 @@ impl FractionalScaleHandler for AppData {
         surface: &wl_surface::WlSurface,
         scale: u32,
     ) {
-        let Some(win) = self.window_for(surface) else { return };
+        let Some(win) = self.window_for(surface) else {
+            return;
+        };
         let inner = &*win.0;
         log::info!("[scale] {} preferred scale: {scale}", inner.span);
 
@@ -1030,8 +1153,12 @@ impl FractionalScaleHandler for AppData {
             .try_dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor })
             .unwrap();
 
-        inner.viewport.set_source(0., 0., width as f64, height as f64);
-        inner.viewport.set_destination(logical_width as i32, logical_height as i32);
+        inner
+            .viewport
+            .set_source(0., 0., width as f64, height as f64);
+        inner
+            .viewport
+            .set_destination(logical_width as i32, logical_height as i32);
 
         inner.adapter.request_redraw();
         inner.frame_pending.set(false);
@@ -1055,7 +1182,9 @@ impl LayerShellHandler for AppData {
         configure: LayerSurfaceConfigure,
         serial: u32,
     ) {
-        let Some(win) = self.window_for(layer.wl_surface()) else { return };
+        let Some(win) = self.window_for(layer.wl_surface()) else {
+            return;
+        };
         let inner = &*win.0;
         inner.configured.set(true);
         // A fresh configure supersedes any outstanding frame ack for this layer.
@@ -1088,10 +1217,10 @@ delegate_viewporter!(AppData);
 // Helpers used by slint_adapter before the loop starts running.
 // ---------------------------------------------------------------------------
 
-/// Handles for the global slint task queue + wakeup fd.
+/// Handles for the global slint task queue + wakeup ping.
 ///
 /// Reads independent thread-locals so it is safe to call from inside
 /// `set_platform()` (i.e. while `APP` is borrowed by `ensure_app`).
-pub(crate) fn proxy_handles() -> (SlintTaskQueue, RawFd) {
-    (slint_task_queue(), slint_eventfd())
+pub(crate) fn proxy_handles() -> (SlintTaskQueue, Ping) {
+    (slint_task_queue(), slint_ping())
 }

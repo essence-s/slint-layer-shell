@@ -97,7 +97,9 @@ slint_layer_shell::shell! {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::builder().filter_level(log::LevelFilter::Info).init();
+    env_logger::builder()
+        .filter_level(log::LevelFilter::Info)
+        .init();
 
     let shell = Shell::new();
 
@@ -108,7 +110,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // Optional scripted check: DEMO_AUTOTEST=1 hides/shows the bar through
-    // slint timers (also validates the TimerList -> calloop timeout path).
+    // slint timers (also validates the TimerList -> calloop timeout path),
+    // resizes the panel and then quits the shared loop cleanly.
     if std::env::var_os("DEMO_AUTOTEST").is_some() {
         let h1 = shell.bar.get_handler();
         let h2 = shell.bar.get_handler();
@@ -132,6 +135,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log::info!("AUTOTEST: panel 300x280");
                 p2.set_size(300, 280);
             });
+        });
+
+        slint::Timer::single_shot(std::time::Duration::from_secs(8), || {
+            log::info!("AUTOTEST: quitting shared event loop");
+            slint::quit_event_loop().unwrap();
         });
     }
 

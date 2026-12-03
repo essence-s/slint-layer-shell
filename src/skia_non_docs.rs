@@ -1,10 +1,10 @@
 use i_slint_core::window::WindowAdapterInternal;
 use i_slint_core::{items::MouseCursor, partial_renderer::DirtyRegion, platform::WindowAdapter};
+use i_slint_renderer_skia::{SkiaRenderer, SkiaSharedContext, software_surface::SoftwareSurface};
 use i_slint_renderer_skia::{
     skia_safe::{self, ColorType},
     software_surface::RenderBuffer,
 };
-use i_slint_renderer_skia::{SkiaRenderer, SkiaSharedContext, software_surface::SoftwareSurface};
 use slint::{PhysicalSize, Window};
 use smithay_client_toolkit::{
     reexports::client::protocol::wl_shm,
@@ -48,7 +48,10 @@ impl RenderBuffer for SkiaSoftwareBufferReal {
             ColorType,
             u8,
             &'a mut [u8],
-        ) -> Result<Option<DirtyRegion>, slint::PlatformError>,
+        ) -> Result<
+            Option<DirtyRegion>,
+            slint::PlatformError,
+        >,
     ) -> std::result::Result<(), slint::PlatformError> {
         let Some((width, height)): Option<(std::num::NonZeroU32, std::num::NonZeroU32)> =
             size.width.try_into().ok().zip(size.height.try_into().ok())
@@ -56,7 +59,11 @@ impl RenderBuffer for SkiaSoftwareBufferReal {
             return Ok(());
         };
 
-        let age = if self.is_buffer_fresh.replace(false) { 0 } else { 1 };
+        let age = if self.is_buffer_fresh.replace(false) {
+            0
+        } else {
+            1
+        };
         let pool = &mut self.pool.borrow_mut();
         *self.last_dirty_region.borrow_mut() = render_callback(
             width,
@@ -121,6 +128,10 @@ impl WindowAdapter for SkiaWindowAdapter {
         }
         log::info!("Set_size is called");
         self.size.set(physical);
+        // The resized buffer is fresh (zero-filled): always request a paint.
+        // Relying on Slint to invalidate the layout leaves a window blank when
+        // the resize happens while hidden or no item changes size (R1/R5).
+        self.needs_redraw.set(true);
         // El renderer pinta en el slot del buffer: si la ventana crece y el
         // buffer no, Skia escribe fuera del slot.
         if physical.width > 0 && physical.height > 0 {
@@ -158,8 +169,10 @@ impl SkiaWindowAdapter {
             last_dirty_region: Default::default(),
             is_buffer_fresh: Cell::new(true),
         });
-        let renderer =
-            SkiaRenderer::new_with_surface(skia_ctx, Box::new(SoftwareSurface::from(buffer.clone())));
+        let renderer = SkiaRenderer::new_with_surface(
+            skia_ctx,
+            Box::new(SoftwareSurface::from(buffer.clone())),
+        );
         Rc::new_cyclic(|w: &Weak<Self>| Self {
             window: slint::Window::new(w.clone()),
             size: Cell::new(PhysicalSize { width, height }),
@@ -207,6 +220,8 @@ impl SkiaWindowAdapter {
         let scale_factor: f32 = scale as f32 / 120.0;
         self.scale_factor.set(scale_factor);
         self.size.set(PhysicalSize { width, height });
+        // New buffer size -> new (zero-filled) slot: repaint unconditionally.
+        self.needs_redraw.set(true);
         log::info!("Physical Size: width: {}, height: {}", width, height);
         *self.buffer.borrow_mut() = Some(
             self.buffer_slint

@@ -1,16 +1,23 @@
 use slint::platform::{EventLoopProxy, Platform, WindowAdapter};
 use std::{
     cell::RefCell,
-    os::unix::io::RawFd,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::skia_non_docs::SkiaWindowAdapter;
+use smithay_client_toolkit::reexports::calloop::ping::Ping;
 
 thread_local! {
     pub(crate) static ADAPTERS: RefCell<Vec<Rc<SkiaWindowAdapter>>> = const { RefCell::new(Vec::new()) };
 }
+
+/// Set by [`SlintEventProxy::quit_event_loop`], consumed by the shared event
+/// loop in `wayland_adapter::run_inner`.
+pub(crate) static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub struct SlintPlatform;
 
@@ -35,16 +42,21 @@ impl Platform for SlintPlatform {
     }
 
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
-        let (queue, fd) = crate::wayland_adapter::proxy_handles();
-        Some(Box::new(SlintEventProxy(queue, fd)))
+        let (queue, ping) = crate::wayland_adapter::proxy_handles();
+        Some(Box::new(SlintEventProxy { queue, ping }))
     }
 }
 
 #[allow(clippy::type_complexity)]
-struct SlintEventProxy(Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>, RawFd);
+struct SlintEventProxy {
+    queue: Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
+    ping: Ping,
+}
 
 impl EventLoopProxy for SlintEventProxy {
     fn quit_event_loop(&self) -> Result<(), i_slint_core::api::EventLoopError> {
+        QUIT_REQUESTED.store(true, Ordering::Release);
+        self.ping.ping();
         Ok(())
     }
 
@@ -52,18 +64,15 @@ impl EventLoopProxy for SlintEventProxy {
         &self,
         event: Box<dyn FnOnce() + Send>,
     ) -> Result<(), i_slint_core::api::EventLoopError> {
-        if let Ok(mut list_of_event) = self.0.try_lock() {
-            (*list_of_event).push(event);
-            drop(list_of_event);
-            if self.1 != -1 {
-                let val: u64 = 1;
-                unsafe {
-                    libc::write(self.1, &val as *const u64 as *const libc::c_void, 8);
-                }
-            }
-        } else {
-            log::warn!("Slint proxy event could not be processed");
-        }
+        // The critical section only appends to the queue; queued closures run
+        // after the lock is released. A blocking lock is therefore safe and,
+        // unlike `try_lock`, it never silently drops the event under
+        // contention (e.g. a second thread invoking while the loop drains).
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
+        self.ping.ping();
         Ok(())
     }
 }
