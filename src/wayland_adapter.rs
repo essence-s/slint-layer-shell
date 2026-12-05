@@ -428,7 +428,9 @@ impl WaylandWindow {
     /// the layer state and waits for a fresh configure before painting.
     pub fn hide(&self) {
         let inner = &*self.0;
-        if !inner.alive.get() || !inner.is_hidden.replace(true) {
+        // `replace` devuelve el valor anterior: si ya estaba oculta no hay
+        // nada que desmapear.
+        if !inner.alive.get() || inner.is_hidden.replace(true) {
             return;
         }
         log::info!("Win: Hiding window {}", inner.span);
